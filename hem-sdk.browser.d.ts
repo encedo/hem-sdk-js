@@ -6,6 +6,8 @@ export declare class HemError extends Error {
 
 /** Decode a JWT payload without verifying it. Returns null on malformed input. */
 export declare function jwtParse(jwt: string): Record<string, any> | null;
+/** Six digits from SHA-256("encedo-pair-code" + reply): the code both screens of a pairing show. */
+export declare function pairingCode(reply: string): Promise<string>;
 
 /** verifyLog()'s answer for an audit-log file in format v2 (firmware 1.3+). */
 export interface LogVerification {
@@ -328,6 +330,11 @@ export declare class HEM {
       qrText: string,
       qrPayload: { link: string; hash: string; user?: string; email?: string; hostname?: string },
     ) => void;
+    /**
+     * Called with the code the phone shows (pairingCode of its reply) and its pid,
+     * before the device is told. Resolve false to stop: throws `pair_refused`.
+     */
+    onReply?: (code: string, pid: string) => boolean | Promise<boolean>;
   } & PollOpts): Promise<unknown>;
 
   /** Scope: keymgmt:list. `returnPubkey` needs the `pubkey_in_list` policy. */

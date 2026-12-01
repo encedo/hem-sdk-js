@@ -237,6 +237,9 @@ await hem.registerExtAuth(token, {
     // qrPayload — same data as an object { link, hash, user, email, hostname }
     renderQrCode(qrText);                   // e.g. a QR library, or quickchart.io
   },
+  // The phone shows a six-digit code after it answers; ask the person whether
+  // it is the same before the module takes the phone's key (false throws pair_refused).
+  onReply: async (code) => confirm(`Does the phone show ${code.slice(0, 3)} ${code.slice(3)}?`),
   pollInterval: 5000,
   pollTimeout: 60000,
   onPending: () => console.log('waiting for the QR to be scanned…'),

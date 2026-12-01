@@ -84,6 +84,25 @@ function inUtf8Len(s, min, max) {
 // --- JWT helpers --------------------------------------------------------------
 
 /** Decode a JWT payload without verifying it (scope, exp, sub...). Returns null on malformed input. */
+/**
+ * The pairing code a person compares on the Manager and on the phone: six
+ * digits from SHA-256 of "encedo-pair-code" followed by the phone's `reply`
+ * (the JWT it sent back for the QR code), first four bytes big-endian, mod
+ * 10^6. Both ends have the `reply` before the pairing is closed - the phone
+ * made it, the Manager gets it from the broker - and it carries the phone's
+ * key and this pairing's jti, so a phone that scanned the QR code in someone
+ * else's place shows a different code. The Encedo Authenticator computes the
+ * same (src-tauri/crates/protocol, `pairing_code`).
+ *
+ * @param {string} reply  The phone's reply as the broker hands it over
+ * @returns {Promise<string>}  Six digits, '000000'..'999999'
+ */
+async function pairingCode(reply) {
+  const d = await sha256(strToBytes('encedo-pair-code' + reply));
+  const n = ((d[0] << 24) | (d[1] << 16) | (d[2] << 8) | d[3]) >>> 0;
+  return String(n % 1_000_000).padStart(6, '0');
+}
+
 function jwtParse(jwt) {
   try {
     const parts = jwt.split('.');
@@ -2108,6 +2127,11 @@ class HEM {
    * @param {Function} [opts.onQrCode]         Called with (qrText, qrPayload).
    *   qrText is the exact JSON string to encode into the QR code (scanned by the
    *   mobile authenticator); qrPayload is the same data as an object.
+   * @param {Function} [opts.onReply]          Called with (code, pid) once the phone has
+   *   answered and before the device is told: `code` is pairingCode() of the
+   *   phone's reply, the six digits the phone shows. Resolve true to go on,
+   *   false to stop - the device never learns the phone's key and this throws
+   *   `pair_refused`. Without it the pairing completes as before.
    * @param {number}   [opts.pollInterval=5000]  Poll interval in ms
    * @param {number}   [opts.pollTimeout=60000]  Max wait time in ms
    * @param {Function} [opts.onPending]        Called each poll while waiting
@@ -2116,6 +2140,7 @@ class HEM {
    */
   async registerExtAuth(token, {
     onQrCode = null,
+    onReply = null,
     pollInterval = 5_000,
     pollTimeout = 60_000,
     onPending = null,
@@ -2158,6 +2183,11 @@ class HEM {
     // Step 6 -- poll until the mobile app scans the QR
     const reply = await this.#broker.waitRegistration(rid, { pollInterval, pollTimeout, onPending, signal });
     if (!reply.pid || !reply.reply) throw new HemError('Missing pid/reply from broker', { code: 'broker_error' });
+
+    // Step 6b -- the person compares the code on both screens before the device takes the key
+    if (onReply && !(await onReply(await pairingCode(reply.reply), reply.pid))) {
+      throw new HemError('Pairing stopped: the code on the phone did not match', { code: 'pair_refused' });
+    }
 
     // Step 7 -- validate the pairing on the device
     const confirmation = await this.#req('POST', `${this.#baseUrl}/api/auth/ext/validate`,
@@ -4333,5 +4363,5 @@ class Attest {
   }
 }
 
-export { Attest, Broker, ENCEDO_DEVICE_CA_SHA256, ENCEDO_ROOT_SHA256, HEM, HemError, REQUIRED_SCOPES, entropyToMnemonic, generateMnemonic, jwtParse, mnemonicToEntropy, validateMnemonic, verifyLog, verifyLoggerKey };
+export { Attest, Broker, ENCEDO_DEVICE_CA_SHA256, ENCEDO_ROOT_SHA256, HEM, HemError, REQUIRED_SCOPES, entropyToMnemonic, generateMnemonic, jwtParse, mnemonicToEntropy, pairingCode, validateMnemonic, verifyLog, verifyLoggerKey };
 //# sourceMappingURL=hem-sdk.browser.js.map

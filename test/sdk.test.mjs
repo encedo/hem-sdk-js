@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import nodeCrypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { HEM, Broker, Attest, HemError, REQUIRED_SCOPES, jwtParse, verifyLog, verifyLoggerKey, generateMnemonic, entropyToMnemonic, mnemonicToEntropy, validateMnemonic } from '../hem-sdk.js';
+import { HEM, Broker, Attest, HemError, REQUIRED_SCOPES, jwtParse, pairingCode, verifyLog, verifyLoggerKey, generateMnemonic, entropyToMnemonic, mnemonicToEntropy, validateMnemonic } from '../hem-sdk.js';
 
 const b64 = (bytes) => Buffer.from(bytes).toString('base64');
 const b64url = (bytes) => Buffer.from(bytes).toString('base64url');
@@ -583,6 +583,25 @@ test('registerExtAuth builds the QR payload with the request hash and completes 
   assert.deepEqual(result.got, { confirmed: 'PID9' }, 'device confirmation is forwarded to finalise');
   const validate = state.log.find((l) => l.path === '/dev/api/auth/ext/validate');
   assert.deepEqual(validate.body, { pid: 'PID9', reply: 'PHONE-REPLY' });
+});
+
+test('pairingCode: six digits from SHA-256("encedo-pair-code" + reply), the vectors the Authenticator checks too', async () => {
+  assert.equal(await pairingCode('PHONE-REPLY'), '515646');
+  assert.equal(await pairingCode('eyJhbGciOiJIUzI1NiJ9.e30.x'), '331103');
+});
+
+test('registerExtAuth onReply: the code of the reply is asked about before the device is told; false stops it', async () => {
+  const hem = mk();
+  const token = await hem.authorizePassword('correct horse', 'system:config');
+  let asked = null;
+  state.regPolls = 0; state.regReadyAfter = 1;
+  const before = state.log.filter((l) => l.path === '/dev/api/auth/ext/validate').length;
+  await assert.rejects(hem.registerExtAuth(token, { pollInterval: 10, onReply: (code, pid) => { asked = { code, pid }; return false; } }), (e) => e.code === 'pair_refused');
+  assert.deepEqual(asked, { code: '515646', pid: 'PID9' });
+  assert.equal(state.log.filter((l) => l.path === '/dev/api/auth/ext/validate').length, before, 'the device never saw the reply');
+  state.regPolls = 0; state.regReadyAfter = 1;
+  const result = await hem.registerExtAuth(token, { pollInterval: 10, onReply: async () => true });
+  assert.equal(result.paired, true);
 });
 
 test('paired authenticators: mac carries epk, list and delete round-trip', async () => {

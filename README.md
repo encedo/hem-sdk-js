@@ -97,7 +97,7 @@ The SDK wraps the HEM device REST API. Operations are grouped as:
 | **Checkin** | `hemCheckin` — connection test + clock sync (call once, first); returns `newfws` / `newuis` when an update is available |
 | **Authentication** (a scope is a string or an array of 1..8; a cached token serves each scope it holds) | `authorizePassword`, `authorizeRemote` (mobile push; cancelling withdraws the event; `require: { uv }` asks the app for a fingerprint / PIN), `authorizeMaster` (the 24 words), `initialize` (device initialisation) |
 | **Master secret** | `generateMnemonic`, `entropyToMnemonic`, `mnemonicToEntropy`, `validateMnemonic` — BIP39, where the entropy *is* the master key |
-| **Mobile authenticators** | `registerExtAuth` (pair; hands the QR payload to the caller), `listExtAuth`, `deleteExtAuth`, `hasExtAuth`, `getExtAuthMac` |
+| **Mobile authenticators** | `registerExtAuth` (pair; hands the QR payload to the caller, `onReply` asks whether the code the phone shows matches `pairingCode`), `listExtAuth`, `deleteExtAuth`, `hasExtAuth`, `getExtAuthMac` |
 | **Provisioning and domains** | `provision` / `installProvisioning` (device certificate), `registerDomain` (`<prefix>.ence.do` + TLS) |
 | **Stripped build** | `rollup.mini.config.js`: only the methods a project lists, with what they call (CLAUDE.md) |
 | **Key management** | `listKeys`, `searchKeys` (prefix / suffix / anywhere, type and mode filters), `listKeysAll` / `searchKeysAll` (every page, async generators), `getKeyPublicInfo`, `createKeyPair`, `deriveKey` (ECDH or HMAC parent), `importPublicKey`, `updateKey`, `deleteKey` — every key in one shape, `HemKey` |
