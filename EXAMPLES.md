@@ -151,6 +151,7 @@ try {
     onPending: () => console.log('waiting for mobile approval…'),
     onEvent: (eventid) => console.log('broker event', eventid),
     signal: ac.signal,
+    ttl: 3600,                                // the period the phone offers first (15 min without it)
   });
 } catch (e) {
   // aborted | timeout: the event has been withdrawn from the broker, so the

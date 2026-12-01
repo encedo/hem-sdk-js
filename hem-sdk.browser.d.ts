@@ -283,6 +283,8 @@ export declare class HEM {
     require?: { uv?: 'bio' | 'pin' } | null;
     /** 1..128 bytes of UTF-8 shown with the request on the phone. */
     note?: string | null;
+    /** Seconds the token should live, 60..43200, sent as `ttl=<s>` in ctx: where the app's period choice starts (15 min without it). */
+    ttl?: number | null;
     /** Called once with the broker event id. */
     onEvent?: (eventid: string) => void;
   }): Promise<string>;

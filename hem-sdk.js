@@ -1954,6 +1954,9 @@ export class HEM {
    * @param {string} [opts.ctx]        1..64 bytes of UTF-8 (with `require` added), copied into the token
    * @param {{uv?: 'bio'|'pin'}} [opts.require]  What the app must ask of its user
    * @param {string} [opts.note]       1..128 bytes of UTF-8 shown with the request on the phone
+   * @param {number} [opts.ttl]        How long the token should live, 60..43200 s, sent as
+   *   `ttl=<s>` in ctx: the Authenticator starts its period choice there (15 min without
+   *   it), the person may choose another. The module cuts any token at 12 h.
    * @param {number} [opts.pollInterval=2000]  Poll interval in ms
    * @param {number} [opts.pollTimeout=60000]  Max wait time in ms
    * @param {Function} [opts.onPending]        Called each poll while waiting (no args)
@@ -1965,6 +1968,7 @@ export class HEM {
     ctx = null,
     require: need = null,
     note = null,
+    ttl = null,
     pollInterval = 2_000,
     pollTimeout = 60_000,
     onPending = null,
@@ -1972,7 +1976,7 @@ export class HEM {
     signal = null,
   } = {}) {
     checkScope(scope);
-    ctx = remoteCtx(ctx, need);
+    ctx = remoteCtx(ctx, need, ttl);
     if (note !== null && !inUtf8Len(note, 1, LIMITS.remoteNote)) {
       throw new HemError(`authorizeRemote: note is 1..${LIMITS.remoteNote} bytes of UTF-8`, { code: 'invalid_arg' });
     }
@@ -4029,7 +4033,7 @@ function certBytes(c) {
  * its user (`uv=bio` / `uv=pin`), joined with ';'. 1..64 bytes of UTF-8 (API reference,
  * POST /api/auth/ext/request).
  */
-function remoteCtx(ctx, need) {
+function remoteCtx(ctx, need, ttl = null) {
   const parts = ctx ? [String(ctx)] : [];
   if (need != null) {
     const unknown = Object.keys(need).filter((k) => k !== 'uv');
@@ -4037,6 +4041,12 @@ function remoteCtx(ctx, need) {
       throw new HemError(`authorizeRemote: require takes { uv: 'bio' | 'pin' }`, { code: 'invalid_arg' });
     }
     if (need.uv) parts.push(`uv=${need.uv}`);
+  }
+  if (ttl != null) {
+    if (!Number.isInteger(ttl) || ttl < 60 || ttl > 43_200) {
+      throw new HemError('authorizeRemote: ttl is a whole number of seconds, 60..43200', { code: 'invalid_arg' });
+    }
+    parts.push(`ttl=${ttl}`);
   }
   const out = parts.join(';');
   if (!inUtf8Len(out, 0, LIMITS.tokenCtx)) throw new HemError(`authorizeRemote: ctx is at most ${LIMITS.tokenCtx} bytes of UTF-8`, { code: 'invalid_arg' });

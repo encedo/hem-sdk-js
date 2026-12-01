@@ -527,6 +527,19 @@ test('authorizeRemote sends the scope and the optional ctx / note; the lifetime 
   assert.deepEqual(Object.keys(plain).sort(), ['epk', 'scope']);
 });
 
+test('authorizeRemote ttl: the period asked for goes in ctx as ttl=<s>, after the caller\'s ctx and uv', async () => {
+  const hem = mk();
+  const sentCtx = () => state.log.filter((e) => e.path === '/dev/api/auth/ext/request').at(-1).body.ctx;
+  await hem.authorizeRemote('system:config', { pollInterval: 5, ttl: 3600 });
+  assert.equal(sentCtx(), 'ttl=3600');
+  hem.clearKeys();
+  await hem.authorizeRemote('keymgmt:list', { pollInterval: 5, ctx: 'oidc', require: { uv: 'pin' }, ttl: 900 });
+  assert.equal(sentCtx(), 'oidc;uv=pin;ttl=900');
+  for (const bad of [59, 43_201, 1.5, '900']) {
+    await assert.rejects(hem.authorizeRemote('keymgmt:list', { ttl: bad }), (e) => e.code === 'invalid_arg', String(bad));
+  }
+});
+
 test('authorizeRemote require: what the app must ask of its user goes in ctx', async () => {
   const hem = mk();
   const sentCtx = () => state.log.filter((e) => e.path === '/dev/api/auth/ext/request').at(-1).body.ctx;
