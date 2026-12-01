@@ -152,6 +152,9 @@ try {
     onEvent: (eventid) => console.log('broker event', eventid),
     signal: ac.signal,
     ttl: 3600,                                // the period the phone offers first (15 min without it)
+    // the phone may approve less: some values left out, a drive without writing
+    onNarrowed: ({ missing }) => showMessage(`Not approved on the phone: ${missing.join(', ')}`),
+    // requireAll: true,                      // or treat that as a failure: throws scope_narrowed
   });
 } catch (e) {
   // aborted | timeout: the event has been withdrawn from the broker, so the

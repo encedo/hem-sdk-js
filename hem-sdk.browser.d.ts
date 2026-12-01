@@ -285,6 +285,10 @@ export declare class HEM {
     note?: string | null;
     /** Seconds the token should live, 60..43200, sent as `ttl=<s>` in ctx: where the app's period choice starts (15 min without it). */
     ttl?: number | null;
+    /** Called when the phone approved less than was asked (values left out, a drive read-only); the token is still returned. */
+    onNarrowed?: (narrowed: { asked: string[]; granted: string[]; missing: string[]; token: string }) => void;
+    /** Less than was asked throws `scope_narrowed` (data: what onNarrowed gets) instead of returning the token. */
+    requireAll?: boolean;
     /** Called once with the broker event id. */
     onEvent?: (eventid: string) => void;
   }): Promise<string>;

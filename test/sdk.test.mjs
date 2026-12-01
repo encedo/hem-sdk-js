@@ -1584,6 +1584,31 @@ test('authorizeRemote: a narrower token is returned and cached on what it holds;
   state.extGranted = undefined;
 });
 
+test('authorizeRemote onNarrowed / requireAll: less than asked is reported; a drive read-only is narrower, not wider', async () => {
+  state.eventPolls = 0; state.eventReadyAfter = 1; state.eventAnswer = { authreply: 'reply-from-phone' };
+  const hem = mk();
+  let seen = null;
+  state.extGranted = ['storage:disk0', 'system:config'];        // writing off, logger:get left out
+  const t = await hem.authorizeRemote(['logger:get', 'storage:disk0:rw', 'system:config'], { pollInterval: 5, onNarrowed: (n) => { seen = n; } });
+  assert.deepEqual(jwtParse(t).scope, ['storage:disk0', 'system:config'], 'read-only is not scope_widened');
+  assert.deepEqual(seen.missing, ['logger:get', 'storage:disk0:rw']);
+  assert.deepEqual(seen.granted, ['storage:disk0', 'system:config']);
+  assert.equal(seen.token, t);
+  hem.clearKeys();
+  state.extGranted = 'keymgmt:list';
+  await assert.rejects(hem.authorizeRemote(['keymgmt:list', 'keymgmt:get'], { pollInterval: 5, requireAll: true }),
+    (e) => e.code === 'scope_narrowed' && e.data.missing.join() === 'keymgmt:get');
+  assert.equal(hem.tokens.length, 0, 'requireAll caches nothing');
+  hem.clearKeys();
+  seen = null;
+  state.extGranted = undefined; state.extAsked = undefined;
+  await hem.authorizeRemote('remote', { pollInterval: 5, onNarrowed: (n) => { seen = n; } });
+  assert.equal(seen, null, 'all of it: no call');
+  state.extGranted = 'storage:disk1:rw';
+  await assert.rejects(hem.authorizeRemote('storage:disk1', { pollInterval: 5 }), (e) => e.code === 'scope_widened', 'read-only asked, rw granted');
+  state.extGranted = undefined;
+});
+
 test('updateKey sends only what changes: label, description, both; null / "" removes the description (firmware with DEV-519)', async () => {
   const hem = mk();
   const sent = () => state.log.filter((e) => e.path === '/dev/api/keymgmt/update').at(-1).body;

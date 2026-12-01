@@ -1142,6 +1142,18 @@ function scopeList(scope) {
   return Array.isArray(scope) ? scope : [scope];
 }
 
+/**
+ * Whether a granted value is within an asked one: the same value, or the same
+ * drive with less access - `storage:diskN` / `:ro` within `:rw` (the phone
+ * turned writing off). Anything else is wider.
+ */
+function scopeCovers(asked, granted) {
+  if (asked === granted) return true;
+  const drive = (s) => /^storage:disk([01])(?::(ro|rw))?$/.exec(s);
+  const a = drive(asked), g = drive(granted);
+  return !!(a && g && a[1] === g[1] && (a[2] === 'rw' || (g[2] ?? 'ro') === (a[2] ?? 'ro')));
+}
+
 /** The device answers a bad scope with a bare 400; catch the shape here. */
 function checkScope(scope) {
   const list = scopeList(scope);
@@ -1956,6 +1968,12 @@ class HEM {
    * @param {string} [opts.ctx]        1..64 bytes of UTF-8 (with `require` added), copied into the token
    * @param {{uv?: 'bio'|'pin'}} [opts.require]  What the app must ask of its user
    * @param {string} [opts.note]       1..128 bytes of UTF-8 shown with the request on the phone
+   * @param {Function} [opts.onNarrowed] Called with { asked, granted, missing, token } when the
+   *   phone approved less than was asked: values left out, or a drive without writing
+   *   (`missing` lists the asked values not granted as they were). The token is still
+   *   returned - tell the person what was not approved, or ask again.
+   * @param {boolean} [opts.requireAll=false]  Treat less than was asked as a failure:
+   *   throws `scope_narrowed` (its `data` is the object onNarrowed gets) and caches nothing.
    * @param {number} [opts.ttl]        How long the token should live, 60..43200 s, sent as
    *   `ttl=<s>` in ctx: the Authenticator starts its period choice there (15 min without
    *   it), the person may choose another. The module cuts any token at 12 h.
@@ -1971,6 +1989,8 @@ class HEM {
     require: need = null,
     note = null,
     ttl = null,
+    onNarrowed = null,
+    requireAll = false,
     pollInterval = 2_000,
     pollTimeout = 60_000,
     onPending = null,
@@ -2025,9 +2045,16 @@ class HEM {
     // is refused here: the firmware takes the phone's answer as it is (a decision, DEV-519), the SDK checks it.
     const granted = scopeList(jwtParse(resp.token)?.scope ?? scope);
     const asked = scopeList(scope);
-    const extra = granted.filter((s) => !asked.includes(s));
+    const extra = granted.filter((g) => !asked.some((a) => scopeCovers(a, g)));
     if (extra.length) {
       throw new HemError(`authorizeRemote: the token carries scope that was not asked for: ${extra.join(' ')}`, { code: 'scope_widened' });
+    }
+    // Less than was asked (values left out on the phone, a drive read-only): say so.
+    const missing = asked.filter((a) => !granted.includes(a));
+    if (missing.length) {
+      const narrowed = { asked, granted, missing, token: resp.token };
+      if (onNarrowed) onNarrowed(narrowed);
+      if (requireAll) throw new HemError(`authorizeRemote: the phone did not approve ${missing.join(' ')}`, { code: 'scope_narrowed', data: narrowed });
     }
 
     this.#cacheStore(scope, resp.token, ctx);
