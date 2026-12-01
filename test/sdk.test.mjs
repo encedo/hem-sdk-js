@@ -598,6 +598,11 @@ test('registerExtAuth builds the QR payload with the request hash and completes 
   assert.deepEqual(validate.body, { pid: 'PID9', reply: 'PHONE-REPLY' });
 });
 
+test('jwtParse reads the payload as UTF-8 (a ctx with Polish letters, found live 2026-12-01)', () => {
+  const payload = Buffer.from(JSON.stringify({ ctx: 'ąę;uv=pin', note: 'Zażółć 🔐' })).toString('base64url');
+  assert.deepEqual(jwtParse(`eyJhbGciOiJIUzI1NiJ9.${payload}.x`), { ctx: 'ąę;uv=pin', note: 'Zażółć 🔐' });
+});
+
 test('pairingCode: six digits from SHA-256("encedo-pair-code" + reply), the vectors the Authenticator checks too', async () => {
   assert.equal(await pairingCode('PHONE-REPLY'), '515646');
   assert.equal(await pairingCode('eyJhbGciOiJIUzI1NiJ9.e30.x'), '331103');

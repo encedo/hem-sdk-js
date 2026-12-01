@@ -107,7 +107,9 @@ function jwtParse(jwt) {
   try {
     const parts = jwt.split('.');
     if (parts.length !== 3) return null;
-    return JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
+    // the payload is UTF-8: atob alone gives one char per byte, so "ą" in a ctx came back as "Ä\x85"
+    const bin = atob(parts[1].replace(/-/g, '+').replace(/_/g, '/'));
+    return JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0))));
   } catch { return null; }
 }
 
