@@ -660,6 +660,8 @@ test('registerDomain asks for a CSR, registers and installs the tls block', asyn
   const install = state.log.filter((l) => l.path === '/dev/api/system/config' && l.method === 'POST').pop();
   assert.deepEqual(install.body, { tls });
   assert.ok(install.auth?.startsWith('Bearer '), 'config writes carry the token');
+  const epa = await hem.registerDomain(token, 'my', { cname: 'k7f3q2.cloud.ence.do' });
+  assert.deepEqual(epa.got, { genuine: 'GEN', csr: 'CSR', cname: 'k7f3q2.cloud.ence.do' }, 'an EPA names its technical name, not an address');
   const again = await hem.registerDomain(token, 'my', { newCertificate: false });
   assert.deepEqual(again.got, { genuine: 'GEN' }, 're-registration sends the attestation only');
   assert.ok(state.log.some((l) => l.path === '/dev/api/system/config/attestation'), 'taken from config/attestation: the auth challenge carries none');

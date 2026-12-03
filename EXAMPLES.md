@@ -293,6 +293,8 @@ const { prefix } = await hem.broker.domainPredefs();
 if (!(await hem.broker.domainTaken('alice'))) {
   const tls = await hem.registerDomain(token, 'alice', { ip: '192.168.7.1' });
 }
+// An EPA has no USB address: its name is a CNAME to the technical name it answers at.
+await hem.registerDomain(token, 'alice', { cname: 'k7f3q2.cloud.ence.do' });
 // Re-issue for an existing registration, without a new CSR:
 await hem.registerDomain(token, 'alice', { newCertificate: false });
 

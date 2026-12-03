@@ -95,7 +95,7 @@ export declare class Broker {
   domainPredefs(): Promise<{ prefix: string[] }>;
   /** true when `<prefix>.ence.do` is already registered (200); false on 404; other failures throw. */
   domainTaken(prefix: string): Promise<boolean>;
-  domainRegister(prefix: string, args: { genuine: string; csr?: string | null; ip?: string | null }): Promise<{ emp: string; key: string; crt: string; [key: string]: unknown } | { id: string; status?: string }>;
+  domainRegister(prefix: string, args: { genuine: string; csr?: string | null; ip?: string | null; cname?: string | null }): Promise<{ emp: string; key: string; crt: string; [key: string]: unknown } | { id: string; status?: string }>;
   /** Status of a registration that answered 201 with an id; the tls block once `status` is 'done'. */
   domainStatus(id: string): Promise<{ status: 'pending' | 'email_confirmed' | 'done' | 'failed'; [key: string]: unknown }>;
   /** Poll domainStatus until done. Rejects with `domain_failed` or `timeout`. */
@@ -503,7 +503,7 @@ export declare class HEM {
    *  In practice: the factory flow in one call (attestation, broker, install). */
   provision(token?: string | null): Promise<Record<string, unknown> | null>;
   /** Register `<prefix>.ence.do` and install the TLS block. Scope: system:config. */
-  registerDomain(token: string | null | undefined, prefix: string, opts?: { ip?: string | null; newCertificate?: boolean; pollInterval?: number; pollTimeout?: number; onPending?: (status: string) => void; signal?: AbortSignal }): Promise<Record<string, unknown>>;
+  registerDomain(token: string | null | undefined, prefix: string, opts?: { ip?: string | null; cname?: string | null; newCertificate?: boolean; pollInterval?: number; pollTimeout?: number; onPending?: (status: string) => void; signal?: AbortSignal }): Promise<Record<string, unknown>>;
   /** Prove the log key with a fresh nonce, fetch one file and verify it. Scope: logger:get. */
   verifyLogFile(token: string | null | undefined, id: string): Promise<LogVerification & { keyProven: boolean; text: string }>;
 

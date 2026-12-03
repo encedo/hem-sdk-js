@@ -826,12 +826,15 @@ class Broker {
    * Register (or re-register) `<prefix>.ence.do` for a device and obtain its
    * TLS material: { emp, key, crt }, which goes to the device as
    * setConfig(token, { tls }). `genuine` is the device attestation; `csr` and
-   * `ip` are given when a new certificate is requested.
+   * `ip` are given when a new certificate is requested. An EPA has no address
+   * of its own on a USB network: its name is a CNAME to the technical name it
+   * answers at (`<id>.cloud.ence.do`), sent as `cname` instead of `ip`.
    */
-  domainRegister(prefix, { genuine, csr = null, ip = null }) {
+  domainRegister(prefix, { genuine, csr = null, ip = null, cname = null }) {
     const body = { genuine };
     if (csr) body.csr = csr;
     if (ip) body.ip = ip;
+    if (cname) body.cname = cname;
     return this.#req('POST', `/domain/register/${encodeURIComponent(prefix)}`, body);
   }
 
@@ -3806,6 +3809,7 @@ class HEM {
    * @param {string} prefix  Hostname prefix, e.g. 'my' for my.ence.do
    * @param {object} [opts]
    * @param {string} [opts.ip]                 LAN address the name should resolve to
+   * @param {string} [opts.cname]              An EPA: the technical name the name points at (CNAME), instead of `ip`
    * @param {boolean} [opts.newCertificate=true]
    * @param {number} [opts.pollInterval=4000]  While an e-mail confirmation is waited for
    * @param {number} [opts.pollTimeout=240000]
@@ -3813,7 +3817,7 @@ class HEM {
    * @param {AbortSignal} [opts.signal]
    * @returns {Promise<object>}  The tls block installed on the device
    */
-  async registerDomain(token, prefix, { ip = null, newCertificate = true, pollInterval = 4_000, pollTimeout = 240_000, onPending = null, signal = null } = {}) {
+  async registerDomain(token, prefix, { ip = null, cname = null, newCertificate = true, pollInterval = 4_000, pollTimeout = 240_000, onPending = null, signal = null } = {}) {
     token = await this.#auto(token, 'registerDomain');   // DEV-535: none passed - the SDK picks it
     let genuine, csr = null;
     if (newCertificate) {
@@ -3826,7 +3830,7 @@ class HEM {
     if (!genuine) genuine = (await this.getAttestation(token)).genuine;
     if (!genuine) throw new HemError('No attestation (genuine) available for domain registration', { code: 'domain_error' });
 
-    let tls = await this.#broker.domainRegister(prefix, { genuine, csr, ip });
+    let tls = await this.#broker.domainRegister(prefix, { genuine, csr, ip, cname });
     // A prefix of the owner's choosing is confirmed by e-mail first: the broker
     // answers with an id, and the tls block follows once the owner has clicked.
     if (!tls?.crt && tls?.id) tls = await this.#broker.waitDomain(tls.id, { pollInterval, pollTimeout, onPending, signal });
