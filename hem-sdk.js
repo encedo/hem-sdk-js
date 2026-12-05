@@ -561,6 +561,14 @@ const BIP39_ENGLISH = (
 
 const BIP39_INDEX = new Map(BIP39_ENGLISH.map((w, i) => [w, i]));
 
+/**
+ * The BIP39 English word list, in order (2048 words): for a page that helps a
+ * person type the 24 words - suggesting words as they are typed. Any four
+ * leading letters name at most one word. mnemonicToEntropy() still checks
+ * the words and their checksum.
+ */
+export const BIP39_WORDS = Object.freeze([...BIP39_ENGLISH]);
+
 /** Normalise as BIP39 requires: NFKD, lower case, single spaces. */
 function normaliseMnemonic(mnemonic) {
   return String(mnemonic).normalize('NFKD').toLowerCase().trim().split(/\s+/).join(' ');

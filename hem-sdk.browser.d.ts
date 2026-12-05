@@ -46,6 +46,8 @@ export declare function entropyToMnemonic(entropy: Uint8Array): Promise<string>;
 /** Throws HemError `mnemonic_invalid` (naming the word) or `mnemonic_checksum`. */
 export declare function mnemonicToEntropy(mnemonic: string): Promise<Uint8Array>;
 export declare function validateMnemonic(mnemonic: string): Promise<boolean>;
+/** The BIP39 English word list, in order (2048 words), for suggesting words as they are typed. */
+export declare const BIP39_WORDS: readonly string[];
 
 export interface PollOpts {
   pollInterval?: number;

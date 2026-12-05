@@ -561,6 +561,14 @@ const BIP39_ENGLISH = (
 
 const BIP39_INDEX = new Map(BIP39_ENGLISH.map((w, i) => [w, i]));
 
+/**
+ * The BIP39 English word list, in order (2048 words): for a page that helps a
+ * person type the 24 words - suggesting words as they are typed. Any four
+ * leading letters name at most one word. mnemonicToEntropy() still checks
+ * the words and their checksum.
+ */
+const BIP39_WORDS = Object.freeze([...BIP39_ENGLISH]);
+
 /** Normalise as BIP39 requires: NFKD, lower case, single spaces. */
 function normaliseMnemonic(mnemonic) {
   return String(mnemonic).normalize('NFKD').toLowerCase().trim().split(/\s+/).join(' ');
@@ -4406,5 +4414,5 @@ class Attest {
   }
 }
 
-export { Attest, Broker, ENCEDO_DEVICE_CA_SHA256, ENCEDO_ROOT_SHA256, HEM, HemError, REQUIRED_SCOPES, entropyToMnemonic, generateMnemonic, jwtParse, mnemonicToEntropy, pairingCode, validateMnemonic, verifyLog, verifyLoggerKey };
+export { Attest, BIP39_WORDS, Broker, ENCEDO_DEVICE_CA_SHA256, ENCEDO_ROOT_SHA256, HEM, HemError, REQUIRED_SCOPES, entropyToMnemonic, generateMnemonic, jwtParse, mnemonicToEntropy, pairingCode, validateMnemonic, verifyLog, verifyLoggerKey };
 //# sourceMappingURL=hem-sdk.browser.js.map

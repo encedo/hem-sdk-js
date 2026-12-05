@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import nodeCrypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { HEM, Broker, Attest, HemError, REQUIRED_SCOPES, jwtParse, pairingCode, verifyLog, verifyLoggerKey, generateMnemonic, entropyToMnemonic, mnemonicToEntropy, validateMnemonic } from '../hem-sdk.js';
+import { HEM, Broker, Attest, HemError, REQUIRED_SCOPES, jwtParse, pairingCode, verifyLog, verifyLoggerKey, generateMnemonic, entropyToMnemonic, mnemonicToEntropy, validateMnemonic, BIP39_WORDS } from '../hem-sdk.js';
 
 const b64 = (bytes) => Buffer.from(bytes).toString('base64');
 const b64url = (bytes) => Buffer.from(bytes).toString('base64url');
@@ -1464,6 +1464,16 @@ test('generateMnemonic makes 24 distinct words that round-trip', async () => {
   assert.equal(seen.size, 20, 'every generated secret is different');
   assert.equal((await generateMnemonic(128)).split(' ').length, 12);
   await assert.rejects(generateMnemonic(200), (e) => e.code === 'mnemonic_invalid');
+});
+
+test('BIP39_WORDS is the English list: 2048 words, frozen, four letters settle one', async () => {
+  assert.equal(BIP39_WORDS.length, 2048);
+  assert.ok(Object.isFrozen(BIP39_WORDS));
+  assert.equal(BIP39_WORDS[0], 'abandon');
+  assert.equal(BIP39_WORDS[2047], 'zoo');
+  const sha = nodeCrypto.createHash('sha256').update(BIP39_WORDS.join('\n') + '\n').digest('hex');
+  assert.equal(sha, '2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda');
+  assert.equal(new Set(BIP39_WORDS.map((w) => w.slice(0, 4))).size, 2048);
 });
 
 test('a mistyped word is caught and named, and the checksum is enforced', async () => {

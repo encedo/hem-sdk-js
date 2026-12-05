@@ -197,6 +197,17 @@ try {
 }
 ```
 
+Typing the words is easier with suggestions. `BIP39_WORDS` is the list itself;
+no two words share their first four letters, so four letters always settle one:
+
+```js
+import { BIP39_WORDS } from './hem-sdk.js';
+
+const suggest = (typed) => BIP39_WORDS.filter((w) => w.startsWith(typed.toLowerCase()));
+suggest('aba');    // ['abandon']
+suggest('ab');     // ['abandon', 'ability', 'able', 'about', ...]
+```
+
 A device personalised by the **v1 Manager** has a master key derived the old
 way (the BIP39 seed at a one-nibble offset). Only for those:
 
