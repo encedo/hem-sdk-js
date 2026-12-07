@@ -268,6 +268,10 @@ const token = await hem.authorizePassword('my-password', 'system:config');
 
 const phones = await hem.listExtAuth(token);      // [{ pid, ... }]
 await hem.deleteExtAuth(token, phones[0].pid);    // unpair on the broker
+
+// A connection test: eight digits pushed to one phone, which shows them.
+const { code } = await hem.testExtAuth(token, phones[0].pid);   // throws http_409: pair it again
+console.log(`The phone should show ${code.slice(0, 4)} ${code.slice(4)}`);
 ```
 
 A paired phone also exists in the device's keychain as a key whose description,

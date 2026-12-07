@@ -97,7 +97,7 @@ The SDK wraps the HEM device REST API. Operations are grouped as:
 | **Checkin** | `hemCheckin` — connection test + clock sync (call once, first); returns `newfws` / `newuis` when an update is available |
 | **Authentication** (a scope is a string or an array of 1..8; a cached token serves each scope it holds) | `authorizePassword`, `authorizeRemote` (mobile push; cancelling withdraws the event; `require: { uv }` asks the app for a fingerprint / PIN), `authorizeMaster` (the 24 words), `initialize` (device initialisation) |
 | **Master secret** | `generateMnemonic`, `entropyToMnemonic`, `mnemonicToEntropy`, `validateMnemonic`, `BIP39_WORDS` (the word list, for suggesting words as they are typed) — BIP39, where the entropy *is* the master key |
-| **Mobile authenticators** | `registerExtAuth` (pair; hands the QR payload to the caller, `onReply` asks whether the code the phone shows matches `pairingCode`), `listExtAuth`, `deleteExtAuth`, `hasExtAuth`, `getExtAuthMac` |
+| **Mobile authenticators** | `registerExtAuth` (pair; hands the QR payload to the caller, `onReply` asks whether the code the phone shows matches `pairingCode`), `listExtAuth`, `deleteExtAuth`, `testExtAuth` (eight digits pushed to one phone, which shows them), `hasExtAuth`, `getExtAuthMac` |
 | **Provisioning and domains** | `provision` / `installProvisioning` (device certificate), `registerDomain` (`<prefix>.ence.do` + TLS) |
 | **Stripped build** | `rollup.mini.config.js`: only the methods a project lists, with what they call (CLAUDE.md) |
 | **Key management** | `listKeys`, `searchKeys` (prefix / suffix / anywhere, type and mode filters), `listKeysAll` / `searchKeysAll` (every page, async generators), `getKeyPublicInfo`, `createKeyPair`, `deriveKey` (ECDH or HMAC parent), `importPublicKey`, `updateKey`, `deleteKey` — every key in one shape, `HemKey` |
@@ -107,7 +107,7 @@ The SDK wraps the HEM device REST API. Operations are grouped as:
 | **Storage** | `lockStorage`, `unlockStorage` |
 | **Audit log** | `getLoggerKey` (with a nonce of ours), `listLogFiles`, `getLogFile`, `verifyLogFile` |
 | **Cache** | `clearCache`, `clearKeys` |
-| **Broker** (`hem.broker`) | `checkin`, `session`, `eventNew`/`eventCheck`/`eventDelete`/`waitEvent`, `registerInit`/`registerCheck`/`registerFinalise`/`waitRegistration`, `subscribersList`/`subscribersDelete`, `download`, `domainPredefs`/`domainTaken`/`domainRegister`/`domainStatus`/`waitDomain`, `provisioning`, `shareEmailPubkey` |
+| **Broker** (`hem.broker`) | `checkin`, `session`, `eventNew`/`eventCheck`/`eventDelete`/`waitEvent`, `registerInit`/`registerCheck`/`registerFinalise`/`waitRegistration`, `subscribersList`/`subscribersDelete`/`subscribersTest`, `download`, `domainPredefs`/`domainTaken`/`domainRegister`/`domainStatus`/`waitDomain`, `provisioning`, `shareEmailPubkey` |
 | **Attestation** (`Attest`, `hem.attest`) | `Attest.prepare` (challenge), `hem.attest` (the device signs), `Attest.verify` (token + PoP, and the login context - `auth`, `org`, `age` - no network), `attest.verifyDevice` (certificate issued by a device CA, chain to the pinned Encedo root), `attest.validate` / `skidKnown` / `pki` (attest.encedo.com) |
 | **Helpers** (exported functions) | `verifyLog` (audit log, format v2, pure Web Crypto), `verifyLoggerKey` (the device signed the nonce it sent with the key, under the label `encedo-logger-key:v1:` - firmware with DEV-519), `jwtParse` |
 
@@ -145,7 +145,7 @@ ask for a token up front:
 | `keymgmt:get` | `getKeyPublicInfo` |
 | `keymgmt:use:<KID>` | all `/crypto/*` operations on that key, and `getKeyPublicInfo` of it (X-Wing and HPKE with two keys: both, in one token) |
 | any valid token | `random`, `hpkeSeal` to `{ pubkey, kem }`, `getAttestation` |
-| `system:config` | `getConfig`, `setConfig`, `setUserPassword`, `registerExtAuth`, `listExtAuth`, `deleteExtAuth`, `registerDomain`, `selftest`, `defragCheck`, `defragStart`, `reboot`, `shutdown`, `rebootToUsbMode` and the upgrade checks / installs |
+| `system:config` | `getConfig`, `setConfig`, `setUserPassword`, `registerExtAuth`, `listExtAuth`, `deleteExtAuth`, `testExtAuth`, `registerDomain`, `selftest`, `defragCheck`, `defragStart`, `reboot`, `shutdown`, `rebootToUsbMode` and the upgrade checks / installs |
 | `system:upgrade` | all upgrade operations, `reboot` |
 | `system:shutdown` | `reboot`, `shutdown` |
 | `storage:disk<N>:rw` | `lockStorage`, `unlockStorage` for that disk |

@@ -225,6 +225,7 @@ async function handle(req, res) {
   if (path === '/brk/notify/register/finalise/RID1') return json(res, 200, { paired: true, got: body });
   if (path === '/brk/notify/subscribers/list') return json(res, 200, [{ pid: 'PID9', label: 'Phone' }]);
   if (path === '/brk/notify/subscribers/delete') return json(res, 200, { deleted: body.pid });
+  if (path === '/brk/notify/subscribers/test') return body.pid === 'GONE' ? json(res, 409, { e: 'token' }) : json(res, 200, { sent: true });
   if (path === '/brk/download/firmware/v2.0.1-_x/bin') { res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); return res.end(Buffer.from([1, 2, 3, 4, 5])); }
   if (path === '/brk/domain/predefs') return json(res, 200, { prefix: ['my', 'dev'] });
   if (path.startsWith('/brk/domain/check/')) return json(res, state.domainTaken[path.split('/').pop()] ? 200 : 404, {});
@@ -1752,4 +1753,17 @@ test('a device that refuses a challenge with 403 (no clock after a boot) hands t
   } finally {
     state.clockUnset = false;
   }
+});
+
+test('testExtAuth: eight digits to one phone through the broker, with the MAC; a phone FCM forgot is http_409', async () => {
+  const hem = mk();
+  const token = await hem.authorizePassword('correct horse', 'system:config');
+  const r = await hem.testExtAuth(token, 'PID9');
+  assert.match(r.code, /^[0-9]{8}$/);
+  assert.equal(r.sent, true);
+  const sent = state.log.filter((l) => l.path === '/brk/notify/subscribers/test').pop();
+  assert.deepEqual({ pid: sent.body.pid, code: sent.body.code, epk: sent.body.epk }, { pid: 'PID9', code: r.code, epk: 'EPK-' + state.eid });
+  assert.deepEqual(await hem.testExtAuth(token, 'PID9', '00001234'), { code: '00001234', sent: true });
+  await assert.rejects(hem.testExtAuth(token, 'PID9', '1234'), (e) => e.code === 'bad_input');
+  await assert.rejects(hem.testExtAuth(token, 'GONE'), (e) => e.code === 'http_409');
 });

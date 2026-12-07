@@ -790,6 +790,16 @@ export class Broker {
     return this.#req('POST', '/notify/subscribers/delete', mac);
   }
 
+  /**
+   * Send one paired authenticator a test push carrying `mac.code` (eight digits),
+   * which the app shows. `mac.pid` names the phone. Resolves { sent: true } once
+   * FCM took it; throws http_409 when FCM no longer knows the phone (pair again),
+   * http_429 for a second test within a minute, http_502 when FCM failed.
+   */
+  subscribersTest(mac) {
+    return this.#req('POST', '/notify/subscribers/test', mac);
+  }
+
   // -- Software downloads ------------------------------------------------------
 
   /**
@@ -1345,6 +1355,7 @@ export const REQUIRED_SCOPES = Object.freeze({
   getExtAuthMac: ['system:config', 'auth:ext:pair'],
   listExtAuth: ['system:config', 'auth:ext:pair'],
   deleteExtAuth: ['system:config', 'auth:ext:pair'],
+  testExtAuth: ['system:config', 'auth:ext:pair'],
   registerExtAuth: ['system:config'],
   createKeyPair: ['keymgmt:gen'],
   importPublicKey: ['keymgmt:imp'],
@@ -2297,6 +2308,27 @@ export class HEM {
     token = await this.#auto(token, 'deleteExtAuth');   // DEV-535: none passed - the SDK picks it
     const mac = await this.getExtAuthMac(token);
     return this.#broker.subscribersDelete({ ...mac, pid });
+  }
+
+  /**
+   * A connection test: the broker pushes eight digits to one paired phone and the
+   * Authenticator shows them, so a person can compare the two screens. Nothing is
+   * asked of the phone and nothing changes. One test a minute per phone.
+   *
+   * Required scope: 'system:config' (or 'auth:ext:pair')
+   *
+   * @param {string} token  Bearer JWT
+   * @param {string} pid    Authenticator id from listExtAuth()
+   * @param {string} [code] Eight digits; drawn at random when left out
+   * @returns {Promise<{code: string, sent: boolean}>}
+   */
+  async testExtAuth(token, pid, code = null) {
+    token = await this.#auto(token, 'testExtAuth');   // DEV-535: none passed - the SDK picks it
+    if (code == null) code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 100000000).padStart(8, '0');
+    if (!/^[0-9]{8}$/.test(code)) throw new HemError('The test code is eight digits', { code: 'bad_input' });
+    const mac = await this.getExtAuthMac(token);
+    const r = await this.#broker.subscribersTest({ ...mac, pid, code });
+    return { code, sent: Boolean(r?.sent) };
   }
 
   /**

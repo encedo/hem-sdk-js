@@ -90,6 +90,7 @@ export declare class Broker {
 
   subscribersList(mac: ExtAuthMac): Promise<Array<{ pid: string; [key: string]: unknown }>>;
   subscribersDelete(mac: ExtAuthMac & { pid: string }): Promise<unknown>;
+  subscribersTest(mac: ExtAuthMac & { pid: string; code: string }): Promise<{ sent: boolean }>;
 
   /** Image announced by hemCheckin() as `newfws` / `newuis`, as bytes. */
   download(kind: 'firmware' | 'dashboard', version: string, opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<Uint8Array>;
@@ -325,6 +326,8 @@ export declare class HEM {
   listExtAuth(token?: string | null): Promise<Array<{ pid: string; [key: string]: unknown }>>;
   /** Unpair one authenticator on the broker; its keychain entry ('RVhUQUlE' + pid) is deleted with deleteKey(). */
   deleteExtAuth(token: string | null | undefined, pid: string): Promise<unknown>;
+  /** Connection test: eight digits pushed to one phone, which shows them. Throws http_409 (pair again), http_429 (once a minute), http_502 (FCM). */
+  testExtAuth(token: string | null | undefined, pid: string, code?: string | null): Promise<{ code: string; sent: boolean }>;
   /** Whether any authenticator is paired. No token needed. */
   hasExtAuth(): Promise<boolean>;
 
