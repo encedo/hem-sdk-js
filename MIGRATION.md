@@ -1,5 +1,37 @@
 # Upgrading the SDK
 
+## Attest: every PoP method, and the challenge mode of attest.encedo.com (2026-12-20)
+
+Nothing breaks: a call that worked before works the same way.
+
+- `Attest.prepare` takes `pop: 'kem'` (ML-KEM-512/768/1024) and `pop: 'hpke'`
+  (keys with mode HPKE), both with `type` and `pubkey` (the key's public key as
+  the HEM gives it, `getKeyPublicInfo().pubkey`). `'ecdh'` also takes
+  `SECP256K1` and `CURVE448`. The key type is now `type`; `curve` is still taken
+  as its older name.
+- `Attest.verify` checks every PoP the firmware makes: signatures of secp256k1,
+  Ed448 and ML-DSA too, KEM-MAC, HPKE export (`pop.method` `'export'`). Where an
+  Ed448 / ML-DSA signature gave `pop_unsupported` it is now checked, in a
+  runtime that has them in Web Crypto (Node 24.7+); a browser still reports
+  `pop_unsupported`. X448 / ML-KEM missing from the runtime make `prepare()`
+  throw `HemError` `unsupported`.
+- For 'kem' / 'hpke' the token's `key.pubkey.primary` must be the `pubkey`
+  given to `prepare()`, else `'key'` fails. A state written by hand without
+  `pubkey` (`{ aud, nonce, kid, pop: null }`, as encedo-oidc and the
+  key-orchestrator build it) is checked as before.
+- A token whose key is not a valid point no longer makes `verify()` throw on a
+  signature or ECDH PoP: the PoP fails (`'pop'`).
+- The ephemeral ECDH private key in `state` is non-extractable now, as its
+  comment always said.
+- New: `attest.challenge({ aud, kid, pop, type, pubkey, bind })` (POST
+  /v1/device/challenge) and `attest.validate(jwt, { crt, challenge })`, whose
+  answer then carries `pop`, `skid`, `key`, `bind` (EXAMPLES.md, "Challenge
+  mode"). The service side is being deployed separately; until it is live
+  `challenge()` gets an HTTP error.
+- New export: `hpkeSendExport` (RFC 9180 sender, export only).
+- What to do: nothing. A test that expected `pop_unsupported` for ML-DSA in
+  Node (as `test/device.mjs` did) now gets the PoP checked.
+
 ## Key mode ECDH_RAW (2026-11-26, firmware DEV-520)
 
 Nothing breaks: the SDK refused a mode the firmware has had since DEV-520.

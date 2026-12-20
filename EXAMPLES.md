@@ -763,13 +763,62 @@ did comes back in `r.auth.actx`, signed by the app:
 const token = await hem.authorizeRemote(scope, { require: { uv: 'bio' } });   // ctx 'uv=bio'
 ```
 
-An ECDH PoP (keys that agree, not sign) needs the key's curve:
-`Attest.prepare({ aud, kid, pop: 'ecdh', curve: 'CURVE25519' })`. Checked
-here: signatures of P-256/384/521 and Ed25519, ECDH-MAC of P-256/384/521 and
-X25519. Ed448, secp256k1, ML-DSA, X448, ML-KEM and HPKE PoPs are TBD; a token
-asking for one is not `ok` here (`pop_unsupported`) — level 2 or the
-`attest_verify` CLI check them. An EPA has no device certificate yet: level 1
-and level 2 only.
+### Every PoP method
+
+The PoP method follows the key (API reference, "PoP method by key type"):
+
+| `pop` | Keys | `prepare()` needs | Token |
+|---|---|---|---|
+| `'sig'` | NIST / secp256k1 with ExDSA, Ed25519, Ed448, ML-DSA | - (the type comes from the token) | `pop.signature` |
+| `'ecdh'` | NIST / secp256k1 with ECDH, X25519, X448 | `type` | `pop.mac` |
+| `'kem'` | ML-KEM-512/768/1024 | `type`, `pubkey` | `pop.mac` |
+| `'hpke'` | keys made with mode HPKE: P-256/384/521, X25519, X448, ML-KEM | `type`, `pubkey` | `pop.export` |
+
+`pubkey` is the key's public key as the HEM gives it (compressed for NIST):
+
+```js
+const { type, pubkey } = await hem.getKeyPublicInfo(token, kid);
+const { request, state } = await Attest.prepare({ aud: 'rp.example', kid, pop: 'hpke', type, pubkey });
+const jwt = await hem.attest(useToken, request);             // pop_args { enc }
+const r = await Attest.verify(jwt, state);                    // r.pop: { method: 'export', result: 'ok' }
+```
+
+`state` keeps the verifier's side - an ephemeral private key, the KEM-MAC key,
+the HPKE exporter secret - as non-extractable `CryptoKey`s; it never leaves
+the process. X448, Ed448, ML-DSA and ML-KEM need them in Web Crypto: Node
+24.7+ has all four, browsers none so far. There `prepare()` throws
+`HemError` `unsupported` (X448, ML-KEM) and `verify()` reports
+`pop_unsupported` (an Ed448 / ML-DSA signature) - use the challenge mode
+below. An EPA has no device certificate yet: level 1 and level 2 only.
+
+### Challenge mode: attest.encedo.com as the verifier
+
+Instead of the SDK, attest.encedo.com can make the request and keep the
+verifier's secret; then it checks every PoP, whatever the runtime, and is a
+third party both sides trust:
+
+```js
+const attest = new Attest();
+const { challenge, request } = await attest.challenge({ aud: 'wg-hub', kid, pop: 'kem', type, pubkey,
+  bind: wgPublicKey });                                        // optional, 1..64 B bound into the nonce
+const jwt = await hem.attest(useToken, request);              // request: as prepare() gives it
+const v = await attest.validate(jwt, { challenge, crt });
+// v: { status: 'valid' | 'valid_unverified' | 'invalid', expired, pop: 'signature' | 'mac' | 'export' | 'none',
+//      skid, key: { kid, type, pubkey (base64) }, bind (base64) }
+// an unknown, expired (300 s) or used challenge: { status: 'invalid', challenge: 'unknown' }
+```
+
+A challenge is used once, by the `validate()` that names it, whatever the
+verdict. A token past its `exp` (a device clock not set yet) stays valid there
+- the challenge is the freshness - and `expired` only reports it. The service
+limits challenges: `http_429` (per IP), `http_503` (`busy`, too many open).
+
+`hpkeSendExport` is the HPKE sender the `'hpke'` PoP runs, exported for other
+uses: RFC 9180 Base mode, `SetupBaseS` + `Export`, on Web Crypto:
+
+```js
+const { enc, secret } = await hpkeSendExport({ pubkey, kem: 'DHKEM-X25519' }, info, 'my-context', 32);
+```
 
 ---
 

@@ -3983,12 +3983,21 @@ const concat = (...parts) => {
   return out;
 };
 
-/** A NIST point as 04 || x || y; a compressed one (02/03 || x) is decompressed. All three curves have p = 3 mod 4. */
+/**
+ * A point as 04 || x || y; a compressed one (02/03 || x) is decompressed and
+ * must lie on the curve. y^2 = x^3 + a x + b, a = -3 for the NIST curves, 0
+ * for secp256k1; all four have p = 3 mod 4. Anything else throws.
+ */
 function uncompressPoint(curve, point) {
-  if (point[0] === 0x04) return point;
   const { p, b, size } = curve;
+  if (point?.[0] === 0x04 && point.length === 1 + 2 * size) return point;
+  if (!((point?.[0] === 0x02 || point?.[0] === 0x03) && point.length === 1 + size)) {
+    throw new HemError(`not a ${curve.name} point`, { code: 'invalid_arg' });
+  }
   const x = bigOf(point.subarray(1));
-  let y = modPow(((x * x * x - 3n * x + b) % p + p) % p, (p + 1n) / 4n, p);
+  const rhs = ((x * x * x + (curve.a ?? -3n) * x + b) % p + p) % p;
+  let y = modPow(rhs, (p + 1n) / 4n, p);
+  if (x >= p || (y * y) % p !== rhs) throw new HemError(`not a ${curve.name} point`, { code: 'invalid_arg' });
   if (Number(y & 1n) !== (point[0] & 1)) y = p - y;
   return concat([0x04], bytesOf(x, size), bytesOf(y, size));
 }
@@ -3996,6 +4005,326 @@ const compressPoint = (u) => concat([0x02 | (u[u.length - 1] & 1)], u.subarray(1
 
 /** One field of the PoP canonical input: uint16 big-endian length, then the bytes. */
 const canonField = (bytes) => concat([bytes.length >> 8, bytes.length & 0xff], bytes);
+
+// -- the PoP crypto: what WebCrypto has, and secp256k1 and HPKE written out ---
+//
+// X448, Ed448, ML-DSA and ML-KEM are newer WebCrypto algorithms: Node 24.7+ has
+// all four (ML-DSA / ML-KEM through the "modern algorithms" additions:
+// 'raw-public' keys, encapsulateBits), browsers have none of them so far
+// (2026-12). Where one is missing the SDK says so (HemError 'unsupported') and
+// points to the challenge mode of attest.encedo.com, which checks every PoP.
+// secp256k1 is in no WebCrypto: it is done here with BigInt (verifier side
+// only - an ECDSA check on public data, and one ephemeral ECDH key).
+
+const POP_KEM = 'encedo-attest-pop:v1:kem';
+const POP_HPKE = 'encedo-attest-pop:v1:hpke';
+
+/** The key types each PoP method takes (API reference, "PoP method by key type"; attest challenge API). */
+const POP_TYPES = Object.freeze({
+  ecdh: ['SECP256R1', 'SECP384R1', 'SECP521R1', 'SECP256K1', 'CURVE25519', 'CURVE448'],
+  kem: ['MLKEM512', 'MLKEM768', 'MLKEM1024'],
+  hpke: ['SECP256R1', 'SECP384R1', 'SECP521R1', 'CURVE25519', 'CURVE448', 'MLKEM512', 'MLKEM768', 'MLKEM1024'],
+});
+const MONTGOMERY = { CURVE25519: { name: 'X25519', size: 32 }, CURVE448: { name: 'X448', size: 56 } };
+const MLKEM_ALG = { MLKEM512: 'ML-KEM-512', MLKEM768: 'ML-KEM-768', MLKEM1024: 'ML-KEM-1024' };
+const SIG_ALG = { ED25519: 'Ed25519', ED448: 'Ed448', MLDSA44: 'ML-DSA-44', MLDSA65: 'ML-DSA-65', MLDSA87: 'ML-DSA-87' };
+
+function unsupportedAlg(op, alg) {
+  return new HemError(`${op}: this runtime's WebCrypto has no ${alg} - check this PoP at attest.encedo.com instead `
+    + '(attest.challenge(), then attest.validate(jwt, { challenge }))', { code: 'unsupported' });
+}
+
+/**
+ * Run a WebCrypto call on an algorithm the runtime may lack. NotSupportedError
+ * (an unknown algorithm) and TypeError (an unknown key format such as
+ * 'raw-public', or no encapsulateBits) are 'unsupported'; DataError (bytes that
+ * are not such a key) is 'invalid_arg'.
+ */
+async function withAlg(op, alg, fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    if (e instanceof HemError) throw e;
+    if (e?.name === 'NotSupportedError' || e instanceof TypeError) throw unsupportedAlg(op, alg);
+    if (e?.name === 'DataError') throw new HemError(`${op}: not a ${alg} public key`, { code: 'invalid_arg' });
+    throw e;
+  }
+}
+
+const HASH_LEN = { 'SHA-256': 32, 'SHA-384': 48, 'SHA-512': 64 };
+
+/** An HMAC key, non-extractable. An empty key is Nh zero bytes - the same HMAC (RFC 2104 pads with zeros), which WebCrypto refuses to import empty. */
+function hmacKey(hash, bytes) {
+  return crypto.subtle.importKey('raw', bytes.length ? bytes : new Uint8Array(HASH_LEN[hash]), { name: 'HMAC', hash }, false, ['sign']);
+}
+async function hmac(hash, key, data) {
+  const k = key instanceof Uint8Array ? await hmacKey(hash, key) : key;
+  return new Uint8Array(await crypto.subtle.sign('HMAC', k, data));
+}
+
+/**
+ * The MAC key of an ECDH / KEM PoP: HKDF-SHA256(IKM = ss, salt = nonce, info,
+ * 32 B), as a non-extractable HMAC key (API reference, "PoP canonical input").
+ * HKDF written out on HMAC (one block: L = Nh): WebCrypto HKDF in Node takes
+ * at most 1024 bytes of info, and a KEM PoP's info carries the ML-KEM key (up to 1568 B).
+ */
+async function popMacKey(ss, nonce, info) {
+  const prk = await hmac('SHA-256', nonce, ss);
+  const raw = await hmac('SHA-256', prk, concat(info, [1]));
+  const key = await hmacKey('SHA-256', raw);
+  prk.fill(0); raw.fill(0);
+  return key;
+}
+
+// secp256k1 (SEC 2): y^2 = x^3 + 7. Jacobian coordinates, the point at infinity has Z = 0.
+const SECP256K1 = {
+  name: 'secp256k1', size: 32, hash: 'SHA-256', a: 0n, b: 7n,
+  p: 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn,
+  n: 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n,
+  G: [0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n, 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n, 1n],
+};
+const k1m = (a) => { const r = a % SECP256K1.p; return r < 0n ? r + SECP256K1.p : r; };
+const K1_INF = [0n, 1n, 0n];
+function k1Double([X, Y, Z]) {
+  if (Z === 0n || Y === 0n) return K1_INF;
+  const A = k1m(X * X), B = k1m(Y * Y), C = k1m(B * B);
+  const D = k1m(2n * (k1m((X + B) * (X + B)) - A - C)), E = k1m(3n * A);
+  const X3 = k1m(E * E - 2n * D);
+  return [X3, k1m(E * (D - X3) - 8n * C), k1m(2n * Y * Z)];
+}
+function k1Add(P, Q) {
+  const [X1, Y1, Z1] = P, [X2, Y2, Z2] = Q;
+  if (Z1 === 0n) return Q;
+  if (Z2 === 0n) return P;
+  const Z1Z1 = k1m(Z1 * Z1), Z2Z2 = k1m(Z2 * Z2);
+  const U1 = k1m(X1 * Z2Z2), U2 = k1m(X2 * Z1Z1);
+  const S1 = k1m(Y1 * Z2 * Z2Z2), S2 = k1m(Y2 * Z1 * Z1Z1);
+  const H = k1m(U2 - U1), r = k1m(2n * (S2 - S1));
+  if (H === 0n) return r === 0n ? k1Double(P) : K1_INF;
+  const I = k1m(4n * H * H), J = k1m(H * I), V = k1m(U1 * I);
+  const X3 = k1m(r * r - J - 2n * V);
+  return [X3, k1m(r * (V - X3) - 2n * S1 * J), k1m((k1m((Z1 + Z2) * (Z1 + Z2)) - Z1Z1 - Z2Z2) * H)];
+}
+/** k * P, a Montgomery ladder: the same steps for every bit (BigInt itself makes no timing promise). */
+function k1Mul(k, P) {
+  let R0 = K1_INF, R1 = P;
+  for (let i = 255n; i >= 0n; i--) {
+    if ((k >> i) & 1n) { R0 = k1Add(R0, R1); R1 = k1Double(R1); } else { R1 = k1Add(R0, R1); R0 = k1Double(R0); }
+  }
+  return R0;
+}
+function k1Affine([X, Y, Z]) {
+  if (Z === 0n) return null;
+  const zi = modPow(Z, SECP256K1.p - 2n, SECP256K1.p), z2 = k1m(zi * zi);
+  return [k1m(X * z2), k1m(Y * z2 * zi)];
+}
+const k1Point = (u) => [bigOf(u.subarray(1, 33)), bigOf(u.subarray(33, 65)), 1n];
+
+/** ECDSA secp256k1 with SHA-256, raw r || s, over msg; `pub` uncompressed (on the curve - uncompressPoint checked it). */
+async function k1Verify(pub, sig, msg) {
+  const { n, G } = SECP256K1;
+  if (sig.length !== 64) return false;
+  const r = bigOf(sig.subarray(0, 32)), s = bigOf(sig.subarray(32));
+  if (r <= 0n || r >= n || s <= 0n || s >= n) return false;
+  const e = bigOf(await sha256(msg)) % n, w = modPow(s, n - 2n, n);
+  const R = k1Affine(k1Add(k1Mul((e * w) % n, G), k1Mul((r * w) % n, k1Point(pub))));
+  return R !== null && R[0] % n === r;
+}
+
+/** An ephemeral secp256k1 key: its compressed public key and a function that agrees a secret (x of d * peer) - the scalar stays in the closure. */
+function k1Ephemeral() {
+  const { n, G } = SECP256K1;
+  let d;
+  do { d = bigOf(crypto.getRandomValues(new Uint8Array(32))); } while (d === 0n || d >= n);
+  const [x, y] = k1Affine(k1Mul(d, G));
+  const derive = (peer) => {
+    const S = k1Affine(k1Mul(d, k1Point(uncompressPoint(SECP256K1, peer))));
+    if (!S) throw new HemError('secp256k1: the shared point is at infinity', { code: 'invalid_arg' });
+    return bytesOf(S[0], 32);
+  };
+  return { pub: concat([0x02 | Number(y & 1n)], bytesOf(x, 32)), derive };
+}
+
+/**
+ * The verifier's ephemeral key of an ECDH PoP, by the attested key's type:
+ * `pub` in the firmware form (NIST and secp256k1 compressed, X25519 / X448
+ * raw), `priv` a non-extractable CryptoKey (secp256k1: a function).
+ */
+async function ecdhEphemeral(op, type) {
+  if (type === 'SECP256K1') { const e = k1Ephemeral(); return { pub: e.pub, priv: e.derive }; }
+  if (NIST_CURVES[type]) {
+    const eph = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: NIST_CURVES[type].name }, false, ['deriveBits']);
+    return { pub: compressPoint(new Uint8Array(await crypto.subtle.exportKey('raw', eph.publicKey))), priv: eph.privateKey };
+  }
+  const m = MONTGOMERY[type];
+  const eph = await withAlg(op, m.name, () => crypto.subtle.generateKey({ name: m.name }, false, ['deriveBits']));
+  return { pub: new Uint8Array(await crypto.subtle.exportKey('raw', eph.publicKey)), priv: eph.privateKey };
+}
+
+/** ECDH(ephemeral private, peer public in the firmware form) -> the shared secret (NIST / secp256k1: x, X25519 / X448: u). */
+async function ecdhAgree(type, priv, peer) {
+  if (typeof priv === 'function') return priv(peer);
+  const curve = NIST_CURVES[type];
+  const m = MONTGOMERY[type];
+  const alg = curve ? { name: 'ECDH', namedCurve: curve.name } : { name: m.name };
+  const key = await crypto.subtle.importKey('raw', curve ? uncompressPoint(curve, peer) : peer, alg, false, []);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: alg.name, public: key }, priv, (curve ?? m).size * 8));
+}
+
+/** ML-KEM encapsulation to `pub` (FIPS 203 encoded): { ss (32 B), ct }. */
+async function mlkemEncap(op, name, pub) {
+  if (typeof crypto.subtle.encapsulateBits !== 'function') throw unsupportedAlg(op, name);
+  const key = await withAlg(op, name, () => crypto.subtle.importKey('raw-public', pub, { name }, false, ['encapsulateBits']));
+  const { sharedKey, ciphertext } = await crypto.subtle.encapsulateBits({ name }, key);
+  return { ss: new Uint8Array(sharedKey), ct: new Uint8Array(ciphertext) };
+}
+
+/** Does `sig` verify for a key of `type` (key.pubkey.primary form) over msg? 'ok' | 'fail' | 'unsupported'. */
+async function sigPopResult(type, pub, sig, msg) {
+  try {
+    if (NIST_CURVES[type]) {
+      const curve = NIST_CURVES[type];
+      const key = await crypto.subtle.importKey('raw', uncompressPoint(curve, pub), { name: 'ECDSA', namedCurve: curve.name }, false, ['verify']);
+      return await crypto.subtle.verify({ name: 'ECDSA', hash: curve.hash }, key, sig, msg) ? 'ok' : 'fail';
+    }
+    if (type === 'SECP256K1') return await k1Verify(uncompressPoint(SECP256K1, pub), sig, msg) ? 'ok' : 'fail';
+    const name = SIG_ALG[type];
+    if (!name) return 'unsupported';
+    const key = await crypto.subtle.importKey(name.startsWith('ML-DSA') ? 'raw-public' : 'raw', pub, { name }, false, ['verify']);
+    return await crypto.subtle.verify({ name }, key, sig, msg) ? 'ok' : 'fail';   // pure EdDSA; ML-DSA with the empty context
+  } catch (e) {
+    return e?.name === 'NotSupportedError' || e instanceof TypeError ? 'unsupported' : 'fail';
+  }
+}
+
+// -- HPKE (RFC 9180), Base mode, the sender side, export only (AEAD 0xFFFF) ---
+// Enough for the verifier of an HPKE PoP: SetupBaseS, then Export. KEMs as the
+// HEM names them (hpkeSeal): the DHKEMs and ML-KEM (draft-ietf-hpke-pq: the
+// shared secret is the ML-KEM one as it is, enc is the ciphertext). Not
+// X-Wing: the HEM has no X-Wing key to attest.
+
+const HPKE_KEMS = {
+  'DHKEM-P256': { id: 0x0010, kdf: 'HKDF-SHA256', curve: NIST_CURVES.SECP256R1, hash: 'SHA-256', nsecret: 32 },
+  'DHKEM-P384': { id: 0x0011, kdf: 'HKDF-SHA384', curve: NIST_CURVES.SECP384R1, hash: 'SHA-384', nsecret: 48 },
+  'DHKEM-P521': { id: 0x0012, kdf: 'HKDF-SHA512', curve: NIST_CURVES.SECP521R1, hash: 'SHA-512', nsecret: 64 },
+  'DHKEM-X25519': { id: 0x0020, kdf: 'HKDF-SHA256', mont: MONTGOMERY.CURVE25519, hash: 'SHA-256', nsecret: 32 },
+  'DHKEM-X448': { id: 0x0021, kdf: 'HKDF-SHA512', mont: MONTGOMERY.CURVE448, hash: 'SHA-512', nsecret: 64 },
+  MLKEM512: { id: 0x0040, kdf: 'HKDF-SHA256', mlkem: 'ML-KEM-512' },
+  MLKEM768: { id: 0x0041, kdf: 'HKDF-SHA256', mlkem: 'ML-KEM-768' },
+  MLKEM1024: { id: 0x0042, kdf: 'HKDF-SHA512', mlkem: 'ML-KEM-1024' },
+};
+const HPKE_KDFS = {
+  'HKDF-SHA256': { id: 0x0001, hash: 'SHA-256' },
+  'HKDF-SHA384': { id: 0x0002, hash: 'SHA-384' },
+  'HKDF-SHA512': { id: 0x0003, hash: 'SHA-512' },
+};
+/** The AEAD only names the suite here (its id is in suite_id); nothing is sealed. 0xFFFF: export only. */
+const HPKE_AEADS = { 'AES128-GCM': 0x0001, 'AES256-GCM': 0x0002, 'CHACHA20-POLY1305': 0x0003, EXPORT_ONLY: 0xffff };
+/** The HPKE KEM of a HEM key type with the HPKE mode; its default KDF is the PoP's (API reference, HPKE suites). */
+const HPKE_KEM_OF_TYPE = {
+  SECP256R1: 'DHKEM-P256', SECP384R1: 'DHKEM-P384', SECP521R1: 'DHKEM-P521', CURVE25519: 'DHKEM-X25519',
+  CURVE448: 'DHKEM-X448', MLKEM512: 'MLKEM512', MLKEM768: 'MLKEM768', MLKEM1024: 'MLKEM1024',
+};
+const HPKE_V1 = strToBytes('HPKE-v1');
+const u16be = (n) => new Uint8Array([n >> 8, n & 0xff]);
+const NO_BYTES = new Uint8Array(0);
+
+/** LabeledExtract(salt, label, ikm) = HKDF-Extract(salt, "HPKE-v1" || suite_id || label || ikm). */
+const labeledExtract = (hash, suite, salt, label, ikm) => hmac(hash, salt, concat(HPKE_V1, suite, strToBytes(label), ikm));
+
+/** LabeledExpand(prk, label, info, L) = HKDF-Expand(prk, I2OSP(L, 2) || "HPKE-v1" || suite_id || label || info, L). */
+async function labeledExpand(hash, suite, prk, label, info, L) {
+  const key = prk instanceof Uint8Array ? await hmacKey(hash, prk) : prk;
+  const fullInfo = concat(u16be(L), HPKE_V1, suite, strToBytes(label), info);
+  const out = [];
+  let t = NO_BYTES;
+  for (let i = 1, n = 0; n < L; i++) { t = await hmac(hash, key, concat(t, fullInfo, [i])); out.push(t); n += t.length; }
+  return concat(...out).subarray(0, L);
+}
+
+/** Encap(pkR) -> { ss, enc }. pkR in the HPKE serialized form (NIST uncompressed). */
+async function hpkeEncap(op, kem, pkR) {
+  if (kem.mlkem) { const { ss, ct } = await mlkemEncap(op, kem.mlkem, pkR); return { ss, enc: ct }; }
+  const alg = kem.curve ? { name: 'ECDH', namedCurve: kem.curve.name } : { name: kem.mont.name };
+  const peer = await withAlg(op, alg.namedCurve ?? alg.name, () => crypto.subtle.importKey('raw', pkR, alg, false, []));
+  const eph = await crypto.subtle.generateKey(alg, false, ['deriveBits']);
+  const enc = new Uint8Array(await crypto.subtle.exportKey('raw', eph.publicKey));
+  let dh;
+  try {
+    dh = new Uint8Array(await crypto.subtle.deriveBits({ name: alg.name, public: peer }, eph.privateKey, (kem.curve ?? kem.mont).size * 8));
+  } catch {
+    dh = null;     // WebCrypto refuses an all-zero X25519 / X448 output
+  }
+  if (!dh || dh.every((b) => b === 0)) throw new HemError(`${op}: the recipient key gives a zero shared secret`, { code: 'invalid_arg' });
+  const suite = concat(strToBytes('KEM'), u16be(kem.id));
+  const prk = await labeledExtract(kem.hash, suite, NO_BYTES, 'eae_prk', dh);
+  const ss = await labeledExpand(kem.hash, suite, prk, 'shared_secret', concat(enc, pkR), kem.nsecret);
+  dh.fill(0); prk.fill(0);
+  return { ss, enc };
+}
+
+/**
+ * SetupBaseS(pkR, info), by default with AEAD 0xFFFF: { enc, ctx } where ctx
+ * holds the exporter secret as a non-extractable HMAC key - nothing else is
+ * kept (no AEAD key: this sender only exports).
+ */
+async function hpkeSetupS(op, kemName, kdfName, pkR, info, aeadName = 'EXPORT_ONLY') {
+  const kem = HPKE_KEMS[kemName];
+  const kdf = HPKE_KDFS[kdfName ?? kem?.kdf];
+  const aead = HPKE_AEADS[aeadName];
+  if (!kem) throw new HemError(`${op}: kem is one of ${Object.keys(HPKE_KEMS).join(', ')}`, { code: 'invalid_arg' });
+  if (!kdf) throw new HemError(`${op}: kdf is one of ${Object.keys(HPKE_KDFS).join(', ')}`, { code: 'invalid_arg' });
+  if (!aead) throw new HemError(`${op}: aead is one of ${Object.keys(HPKE_AEADS).join(', ')}`, { code: 'invalid_arg' });
+  const pk = kem.curve ? uncompressPoint(kem.curve, pkR) : pkR;
+  const { ss, enc } = await hpkeEncap(op, kem, pk);
+  const suite = concat(strToBytes('HPKE'), u16be(kem.id), u16be(kdf.id), u16be(aead));
+  const ksc = concat([0], await labeledExtract(kdf.hash, suite, NO_BYTES, 'psk_id_hash', NO_BYTES),
+    await labeledExtract(kdf.hash, suite, NO_BYTES, 'info_hash', info));
+  const secret = await labeledExtract(kdf.hash, suite, ss, 'secret', NO_BYTES);
+  const exp = await labeledExpand(kdf.hash, suite, secret, 'exp', ksc, HASH_LEN[kdf.hash]);
+  const ctx = { hash: kdf.hash, suite, exporter: await hmacKey(kdf.hash, exp) };
+  ss.fill(0); secret.fill(0); exp.fill(0);
+  return { enc, ctx };
+}
+
+/** Context.Export(exporter_context, L) = LabeledExpand(exporter_secret, "sec", exporter_context, L). */
+const hpkeExportFrom = (ctx, exporterContext, L) => labeledExpand(ctx.hash, ctx.suite, ctx.exporter, 'sec', exporterContext, L);
+
+/**
+ * HPKE (RFC 9180) Base mode, the sender side, export only: SetupBaseS(pkR,
+ * info), then Export(exporterContext, length) - computed here, not in a HEM.
+ * It is what the verifier of an HPKE PoP runs (Attest.prepare() does it for
+ * you); a recipient holding the private key gets the same secret from `enc`
+ * (in a HEM: the HPKE PoP of an attestation). The suite's AEAD is export-only
+ * (0xFFFF) unless `aead` names one - it changes the secret (it is part of the
+ * suite id), nothing is sealed.
+ *
+ * KEMs as hpkeSeal() names them, without X-Wing: 'DHKEM-P256', 'DHKEM-P384',
+ * 'DHKEM-P521', 'DHKEM-X25519', 'DHKEM-X448', 'MLKEM512', 'MLKEM768',
+ * 'MLKEM1024'. A NIST key may be compressed. X448 and ML-KEM need a runtime
+ * with them in WebCrypto (Node 24.7+; no browser so far), else 'unsupported'.
+ *
+ * @param {{pubkey: Uint8Array, kem: string}} recipient
+ * @param {Uint8Array|string} info
+ * @param {Uint8Array|string} exporterContext
+ * @param {number} length  1..255 * Nh bytes
+ * @param {object} [opts]
+ * @param {'HKDF-SHA256'|'HKDF-SHA384'|'HKDF-SHA512'} [opts.kdf]  Default: the KEM's (as the HEM's)
+ * @param {'AES128-GCM'|'AES256-GCM'|'CHACHA20-POLY1305'|'EXPORT_ONLY'} [opts.aead='EXPORT_ONLY']
+ * @returns {Promise<{enc: Uint8Array, secret: Uint8Array}>}
+ */
+async function hpkeSendExport(recipient, info, exporterContext, length, opts) {
+  const { kdf = null, aead = 'EXPORT_ONLY' } = optsArg('hpkeSendExport', arguments, 4);
+  if (!(recipient?.pubkey instanceof Uint8Array) || typeof recipient.kem !== 'string') {
+    throw new HemError('hpkeSendExport: the recipient is { pubkey: Uint8Array, kem }', { code: 'invalid_arg' });
+  }
+  const hash = HPKE_KDFS[kdf ?? HPKE_KEMS[recipient.kem]?.kdf]?.hash;
+  if (!Number.isInteger(length) || length < 1 || (hash && length > 255 * HASH_LEN[hash])) {
+    throw new HemError('hpkeSendExport: length is 1..255 * Nh bytes', { code: 'invalid_arg' });
+  }
+  const { enc, ctx } = await hpkeSetupS('hpkeSendExport', recipient.kem, kdf, recipient.pubkey, asBytes(info), aead);
+  return { enc, secret: await hpkeExportFrom(ctx, asBytes(exporterContext), length) };
+}
 
 // -- a little DER: enough to read a certificate and check who signed it -------
 
@@ -4175,48 +4504,81 @@ class Attest {
   }
 
   /**
-   * A fresh challenge for HEM.attest(): a 32-byte nonce, and for a PoP what
-   * the verifier side needs. Pass `request` to hem.attest() and keep `state`
-   * for verify() - it holds the verifier's ephemeral private key (as a
-   * non-extractable CryptoKey) for an ECDH PoP.
+   * A fresh challenge for HEM.attest(), checked here (level 1, no network): a
+   * 32-byte nonce, and for a PoP what the verifier side needs. Pass `request`
+   * to hem.attest() and keep `state` for verify() - the verifier's secrets in
+   * it are non-extractable CryptoKeys (secp256k1: a closure).
    *
-   * PoP methods: 'sig' (keys that sign: NIST with ExDSA, Ed25519/Ed448,
-   * ML-DSA) and 'ecdh' (keys that agree: NIST with ECDH, X25519; give `curve`
-   * = the key's type). KEM and HPKE PoPs: TBD.
+   * PoP methods (API reference, "PoP method by key type"):
+   * - 'sig': keys that sign - NIST and secp256k1 with ExDSA, Ed25519, Ed448,
+   *   ML-DSA. Needs no `type`: verify() reads it from the token.
+   * - 'ecdh': keys that agree - SECP256R1/384R1/521R1/256K1 with ECDH,
+   *   CURVE25519, CURVE448. `type` = the key's type.
+   * - 'kem': ML-KEM keys (MLKEM512/768/1024). `type` and `pubkey`.
+   * - 'hpke': keys with the HPKE mode - SECP256R1/384R1/521R1, CURVE25519,
+   *   CURVE448, MLKEM512/768/1024. `type` and `pubkey`.
+   * `pubkey` is the key's public key as the HEM gives it
+   * (getKeyPublicInfo().pubkey, key.pubkey.primary of an earlier attestation):
+   * NIST compressed, X25519 / X448 raw, ML-KEM encoded.
+   *
+   * X448 / ML-KEM need them in WebCrypto: Node 24.7+ has both, browsers
+   * neither (2026-12) - there this throws HemError 'unsupported'; use
+   * attest.challenge() instead, attest.encedo.com checks every PoP.
    *
    * @param {object} args
    * @param {string} args.aud  Who is asking, 1..64 printable ASCII
    * @param {string} [args.kid]  A key to attest along with the device
    * @param {boolean} [args.includeMetadata=false]  Its label and description too
-   * @param {'sig'|'ecdh'|null} [args.pop]
-   * @param {'SECP256R1'|'SECP384R1'|'SECP521R1'|'CURVE25519'} [args.curve]  For 'ecdh'
+   * @param {'sig'|'ecdh'|'kem'|'hpke'|null} [args.pop]
+   * @param {string} [args.type]  The key's type, for 'ecdh', 'kem', 'hpke'
+   * @param {Uint8Array} [args.pubkey]  The key's public key, for 'kem', 'hpke'
+   * @param {string} [args.curve]  The older name of `type` (for 'ecdh')
    * @returns {Promise<{request: object, state: object}>}
    */
-  static async prepare({ aud, kid = null, includeMetadata = false, pop = null, curve = null } = {}) {
+  static async prepare({ aud, kid = null, includeMetadata = false, pop = null, type = null, pubkey = null, curve = null } = {}) {
     if (!aud) throw new HemError('prepare: aud is required', { code: 'invalid_arg' });
     if (pop && !kid) throw new HemError('prepare: a proof of possession needs a kid', { code: 'invalid_arg' });
+    if (pop && !['sig', 'ecdh', 'kem', 'hpke'].includes(pop)) throw new HemError(`prepare: pop is 'sig', 'ecdh', 'kem' or 'hpke', got ${pop}`, { code: 'invalid_arg' });
+    if (type && curve && type !== curve) throw new HemError('prepare: type and curve differ (curve is the older name of type)', { code: 'invalid_arg' });
+    type = type ?? curve;
+    if (pop && pop !== 'sig' && !POP_TYPES[pop].includes(type)) {
+      throw new HemError(`prepare: a '${pop}' PoP needs type ${POP_TYPES[pop].join(', ')}, got ${type}`, { code: 'invalid_arg' });
+    }
+    if ((pop === 'kem' || pop === 'hpke') && !(pubkey instanceof Uint8Array)) {
+      throw new HemError(`prepare: a '${pop}' PoP needs the key's pubkey (Uint8Array, as the HEM gives it)`, { code: 'invalid_arg' });
+    }
     const nonce = crypto.getRandomValues(new Uint8Array(32));
     const request = { nonce, aud };
     const state = { aud, nonce, kid: kid?.toLowerCase() ?? null, pop };
     if (kid) request.kid = kid;
     if (includeMetadata) request.includeMetadata = true;
+    const audBytes = strToBytes(aud);
     if (pop === 'sig') {
       request.popArgs = {};
     } else if (pop === 'ecdh') {
-      let eph, pub;
-      if (curve === 'CURVE25519') {
-        eph = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
-        pub = new Uint8Array(await crypto.subtle.exportKey('raw', eph.publicKey));
-      } else if (NIST_CURVES[curve]) {
-        eph = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: NIST_CURVES[curve].name }, true, ['deriveBits']);
-        pub = compressPoint(new Uint8Array(await crypto.subtle.exportKey('raw', eph.publicKey)));
-      } else {
-        throw new HemError(`prepare: an ECDH PoP needs curve SECP256R1, SECP384R1, SECP521R1 or CURVE25519 (others TBD), got ${curve}`, { code: 'invalid_arg' });
-      }
-      Object.assign(state, { curve, ephPriv: eph.privateKey, ephPub: pub });
+      const { pub, priv } = await ecdhEphemeral('prepare', type);
+      Object.assign(state, { type, curve: type, ephPriv: priv, ephPub: pub });
       request.popArgs = { verifierEphPub: pub };
-    } else if (pop) {
-      throw new HemError(`prepare: pop is 'sig' or 'ecdh' (KEM / HPKE: TBD), got ${pop}`, { code: 'invalid_arg' });
+    } else if (pop === 'kem') {
+      // KEM-MAC: we encapsulate to the key; only its holder decapsulates the
+      // secret the MAC key comes from. All of it is known now, so only the MAC key is kept.
+      const pub = new Uint8Array(pubkey);
+      const { ss, ct } = await mlkemEncap('prepare', MLKEM_ALG[type], pub);
+      const info = concat(canonField(strToBytes(POP_KEM)), canonField(audBytes), canonField(pub));
+      const macKey = await popMacKey(ss, nonce, info);
+      ss.fill(0);
+      Object.assign(state, { type, pubkey: pub, macKey, ctHash: await sha256(ct) });
+      request.popArgs = { ciphertext: ct };
+    } else if (pop === 'hpke') {
+      // HPKE export: we are the sender, the key the recipient; info binds aud,
+      // the key (HPKE form: NIST uncompressed) and the nonce.
+      const pub = new Uint8Array(pubkey);
+      let pk;
+      try { pk = NIST_CURVES[type] ? uncompressPoint(NIST_CURVES[type], pub) : pub; } catch { throw new HemError(`prepare: not a ${type} public key`, { code: 'invalid_arg' }); }
+      const info = concat(canonField(strToBytes(POP_HPKE)), canonField(audBytes), canonField(pk), canonField(nonce));
+      const { enc, ctx } = await hpkeSetupS('prepare', HPKE_KEM_OF_TYPE[type], null, pk, info);
+      Object.assign(state, { type, pubkey: pub, hpke: ctx });
+      request.popArgs = { enc };
     }
     return { request, state };
   }
@@ -4225,15 +4587,16 @@ class Attest {
    * Level 1: check an attestation token on its own - no network. Without
    * `state` the token is checked for itself (signature, kid, issuer, shape);
    * with the state from prepare() also that it answers that challenge (aud,
-   * nonce, the key, and its proof of possession).
+   * nonce, the key - for 'kem' / 'hpke' also its public key - and its proof of
+   * possession).
    *
    * `ok` is false when any check failed (`failed` names them) - also when a
-   * requested PoP could not be checked here ('pop_unsupported': Ed448,
-   * secp256k1, ML-DSA, X448, ML-KEM, HPKE are TBD; level 2 or the CLI verifier
-   * does them). `expired` (past `exp` + leeway) is reported, not failed: the
-   * nonce already binds a token to its request. `point` is the device key
-   * (04 || x || y) for verifyDevice(); `skid` is what the manufacturer's
-   * registry is keyed by.
+   * requested PoP could not be checked here ('pop_unsupported': a signature
+   * of Ed448 or ML-DSA where the runtime's WebCrypto lacks them - browsers;
+   * attest.challenge() / validate() check those). `expired` (past `exp` +
+   * leeway) is reported, not failed: the nonce already binds a token to its
+   * request. `point` is the device key (04 || x || y) for verifyDevice();
+   * `skid` is what the manufacturer's registry is keyed by.
    *
    * @param {string|{attestation: string}} jwt  The token, or the device's reply
    * @param {object|null} [state]  From prepare()
@@ -4254,7 +4617,7 @@ class Attest {
    * @param {number} [opts.maxAge]  Fail 'age' when the login started longer ago (s)
    * @returns {Promise<{ok: boolean, failed: string[], expired: boolean, skid: string|null,
    *          skid256: string|null, point: Uint8Array|null, header: object|null, claims: object|null,
-   *          pop: {method: string|null, result: 'ok'|'fail'|'unsupported'|'none'},
+   *          pop: {method: 'signature'|'mac'|'export'|null, result: 'ok'|'fail'|'unsupported'|'none'},
    *          auth: {method: 'pwd'|'ext', iat: number, age: number, authTime: number, org: string|null,
    *          actx: object|null, akid: string|null, trustedTime: boolean}|null}>}
    */
@@ -4293,7 +4656,9 @@ class Attest {
       check('nonce', typeof c.nonce === 'string' && bytesEqual(fromB64(c.nonce), state.nonce));
     }
     if (state?.kid) {
-      check('key', c.key?.kid?.toLowerCase() === state.kid);
+      // 'kem' / 'hpke': the PoP was made for the public key we were given - the token must name that one
+      const pub = b64OrNull(c.key?.pubkey?.primary);
+      check('key', c.key?.kid?.toLowerCase() === state.kid && (!state.pubkey || (pub !== null && bytesEqual(pub, state.pubkey))));
       if (state.pop) await Attest.#checkPop(r, c, state, check);
     }
     if (c.auth !== undefined) {
@@ -4310,55 +4675,47 @@ class Attest {
   }
 
   static async #checkPop(r, c, state, check) {
-    const type = c.key?.type;
     const pub = b64OrNull(c.key?.pubkey?.primary);
     const aud = strToBytes(state.aud);
+    const done = (result) => {
+      r.pop.result = result;
+      if (result === 'unsupported') check('pop_unsupported', false);
+      else check('pop', result === 'ok');
+    };
     if (state.pop === 'sig') {
       r.pop.method = 'signature';
       const sig = b64OrNull(c.pop?.signature);
-      if (!check('pop', sig && pub)) { r.pop.result = 'fail'; return; }
+      if (!sig || !pub) return done('fail');
       const msg = concat(canonField(strToBytes(POP_SIG)), canonField(aud), canonField(pub), canonField(state.nonce));
-      let key, alg;
-      if (NIST_CURVES[type]) {
-        const curve = NIST_CURVES[type];
-        key = await crypto.subtle.importKey('raw', uncompressPoint(curve, pub), { name: 'ECDSA', namedCurve: curve.name }, false, ['verify']);
-        alg = { name: 'ECDSA', hash: curve.hash };
-      } else if (type === 'ED25519') {
-        key = await crypto.subtle.importKey('raw', pub, { name: 'Ed25519' }, false, ['verify']);
-        alg = { name: 'Ed25519' };
-      } else {
-        r.pop.result = 'unsupported';
-        check('pop_unsupported', false);
-        return;
-      }
-      r.pop.result = await crypto.subtle.verify(alg, key, sig, msg) ? 'ok' : 'fail';
-      check('pop', r.pop.result === 'ok');
-      return;
+      return done(await sigPopResult(c.key?.type, pub, sig, msg));
     }
-    // ECDH-MAC: our ephemeral key and the attested key agree a secret; the MAC
-    // under a key derived from it proves the HEM holds the private half.
+    if (state.pop === 'hpke') {
+      // HPKE export: only the holder of the key opens our enc and exports the same secret.
+      r.pop.method = 'export';
+      const exp = b64OrNull(c.pop?.export);
+      if (exp?.length !== 32 || !pub) return done('fail');
+      return done(bytesEqual(await hpkeExportFrom(state.hpke, strToBytes('pop'), 32), exp) ? 'ok' : 'fail');
+    }
+    // ECDH-MAC / KEM-MAC: a secret only the key's holder can share with us; the
+    // MAC under a key derived from it proves the HEM holds the private half.
     r.pop.method = 'mac';
     const mac = b64OrNull(c.pop?.mac);
-    if (!check('pop', mac?.length === 32 && pub)) { r.pop.result = 'fail'; return; }
-    let ss;
-    try {
-      if (state.curve === 'CURVE25519') {
-        ss = await x25519(state.ephPriv, pub);
-      } else {
-        const curve = NIST_CURVES[state.curve];
-        const peer = await crypto.subtle.importKey('raw', uncompressPoint(curve, pub), { name: 'ECDH', namedCurve: curve.name }, false, []);
-        ss = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: peer }, state.ephPriv, curve.size * 8));
-      }
-    } catch {
-      r.pop.result = 'fail'; check('pop', false); return;
+    if (mac?.length !== 32 || !pub) return done('fail');
+    let macKey, info, last;
+    if (state.pop === 'kem') {
+      info = concat(canonField(strToBytes(POP_KEM)), canonField(aud), canonField(state.pubkey));
+      macKey = state.macKey;
+      last = state.ctHash;
+    } else {
+      let ss;
+      try { ss = await ecdhAgree(state.type ?? state.curve, state.ephPriv, pub); } catch { return done('fail'); }
+      info = concat(canonField(strToBytes(POP_ECDH)), canonField(aud), canonField(pub));
+      macKey = await popMacKey(ss, state.nonce, info);
+      ss.fill(0);
+      last = state.ephPub;
     }
-    const info = concat(canonField(strToBytes(POP_ECDH)), canonField(aud), canonField(pub));
-    const ikm = await crypto.subtle.importKey('raw', ss, 'HKDF', false, ['deriveBits']);
-    const macKey = new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: state.nonce, info }, ikm, 256));
-    const hk = await crypto.subtle.importKey('raw', macKey, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-    const want = new Uint8Array(await crypto.subtle.sign('HMAC', hk, concat(info, canonField(state.nonce), canonField(state.ephPub))));
-    r.pop.result = bytesEqual(want, mac) ? 'ok' : 'fail';
-    check('pop', r.pop.result === 'ok');
+    const want = await hmac('SHA-256', macKey, concat(info, canonField(state.nonce), canonField(last)));
+    done(bytesEqual(want, mac) ? 'ok' : 'fail');
   }
 
   /**
@@ -4384,7 +4741,8 @@ class Attest {
     let cert;
     try { cert = parseCertificate(certBytes(crt)); } catch { return { ok: false, chain: [], reason: 'certificate' }; }
     const chain = [nameCN(cert.subject)];
-    const key = cert.keyAlg === '1.2.840.10045.2.1' && cert.keyParam === NIST_CURVES.SECP256R1.oid ? uncompressPoint(NIST_CURVES.SECP256R1, cert.key) : null;
+    let key = null;
+    try { if (cert.keyAlg === '1.2.840.10045.2.1' && cert.keyParam === NIST_CURVES.SECP256R1.oid) key = uncompressPoint(NIST_CURVES.SECP256R1, cert.key); } catch { /* not a point: 'key' */ }
     if (!key || !point || !bytesEqual(key, point)) return { ok: false, chain, reason: 'key' };
 
     const pool = (cas ?? (await this.pki()).map(e => e.pem)).map(c => parseCertificate(certBytes(c)));
@@ -4406,18 +4764,99 @@ class Attest {
   }
 
   /**
+   * Level 2 with a challenge: attest.encedo.com makes the request for the HEM
+   * and keeps the verifier's secret, so it checks every PoP - also those this
+   * runtime cannot (X448, ML-KEM, HPKE in a browser) - and is a third party
+   * both sides trust. Pass `request` to hem.attest() (it is in the form
+   * prepare() gives: nonce and popArgs as bytes; set `includeMetadata` on it
+   * if wanted), then the JWT and `challenge` to validate().
+   *
+   * `type` for 'ecdh', 'kem', 'hpke' and `pubkey` (as the HEM gives it, see
+   * prepare()) for 'kem', 'hpke'. `bind`: 1..64 bytes of the caller's (a
+   * WireGuard public key, say) bound into the nonce - only attest.encedo.com
+   * can recompute it, and validate() echoes it. A challenge lives 300 s and is
+   * used once. The service limits challenges per IP (http_429) and open ones
+   * altogether (http_503, `busy`).
+   *
+   * @param {object} args
+   * @param {string} args.aud  Who is asking, 1..64 printable ASCII
+   * @param {string} [args.kid]  The key to attest (needed for a PoP)
+   * @param {'sig'|'ecdh'|'kem'|'hpke'|null} [args.pop]
+   * @param {string} [args.type]
+   * @param {Uint8Array} [args.pubkey]
+   * @param {Uint8Array} [args.bind]
+   * @param {boolean} [args.includeMetadata=false]  Copied into `request`; not sent to attest
+   * @returns {Promise<{challenge: string, expires: number, request: {nonce: Uint8Array, aud: string,
+   *          kid?: string, includeMetadata?: boolean, popArgs?: object}}>}
+   */
+  async challenge({ aud, kid = null, pop = null, type = null, pubkey = null, bind = null, includeMetadata = false } = {}) {
+    if (typeof aud !== 'string' || !/^[\x20-\x7e]{1,64}$/.test(aud)) throw new HemError('challenge: aud is 1..64 printable ASCII', { code: 'invalid_arg' });
+    if (kid !== null && !KID_RE.test(String(kid))) throw new HemError('challenge: kid is 32 hex characters', { code: 'invalid_arg' });
+    if (pop && !kid) throw new HemError('challenge: a proof of possession needs a kid', { code: 'invalid_arg' });
+    if (pop && !['sig', 'ecdh', 'kem', 'hpke'].includes(pop)) throw new HemError(`challenge: pop is 'sig', 'ecdh', 'kem' or 'hpke', got ${pop}`, { code: 'invalid_arg' });
+    if (pop && pop !== 'sig' && !POP_TYPES[pop].includes(type)) {
+      throw new HemError(`challenge: a '${pop}' PoP needs type ${POP_TYPES[pop].join(', ')}, got ${type}`, { code: 'invalid_arg' });
+    }
+    if ((pop === 'kem' || pop === 'hpke') && !(pubkey instanceof Uint8Array && pubkey.length)) {
+      throw new HemError(`challenge: a '${pop}' PoP needs the key's pubkey (Uint8Array)`, { code: 'invalid_arg' });
+    }
+    if (bind !== null && !(bind instanceof Uint8Array && bind.length >= 1 && bind.length <= 64)) {
+      throw new HemError('challenge: bind is 1..64 bytes', { code: 'invalid_arg' });
+    }
+    const body = { aud };
+    if (kid) body.kid = kid;
+    if (pop) body.pop = pop;
+    if (pop && pop !== 'sig') body.type = type;
+    if (pop === 'kem' || pop === 'hpke') body.pubkey = toB64(pubkey);
+    if (bind) body.bind = toB64(bind);
+    const ret = await this.#req('POST', '/v1/device/challenge', body);
+    const w = ret?.request;
+    if (typeof ret?.challenge !== 'string' || typeof w?.nonce !== 'string') {
+      throw new HemError('No challenge in the answer', { code: 'attest_error', data: ret });
+    }
+    // the request as hem.attest() takes it (prepare()'s form): bytes, camelCase
+    const request = { nonce: fromB64(w.nonce), aud: w.aud ?? aud };
+    if (w.kid) request.kid = w.kid;
+    if (includeMetadata) request.includeMetadata = true;
+    if (w.pop_args) {
+      const a = w.pop_args;
+      request.popArgs = {};
+      if (a.verifier_eph_pub) request.popArgs.verifierEphPub = fromB64(a.verifier_eph_pub);
+      if (a.ciphertext) request.popArgs.ciphertext = fromB64(a.ciphertext);
+      if (a.enc) request.popArgs.enc = fromB64(a.enc);
+    }
+    return { challenge: ret.challenge, expires: ret.expires, request };
+  }
+
+  /**
    * Level 2: attest.encedo.com checks the token and the device - with `crt`
    * the certificate (chain, revocation lists, its key = the token's), without
    * it its registry of issued certificates. It says only the verdict.
    *
+   * With `challenge` (from challenge()) it also checks that the token answers
+   * it: nonce, aud, the key asked for, its PoP of the method asked for (for
+   * 'kem' / 'hpke' made for the pubkey given). The challenge is used up by
+   * this call whatever the verdict; an unknown, expired or used one gives
+   * `{status: 'invalid', challenge: 'unknown'}`. Freshness then comes from the
+   * challenge, so a token past its `exp` (a device clock not set) stays valid,
+   * `expired` only reports it. Extra fields, with a challenge only: `pop`
+   * (which PoP was checked: 'signature' | 'mac' | 'export' | 'none'), `skid`
+   * (hex SHA-1 of the device key), `key` ({kid, type, pubkey (base64)} when
+   * the token has a key block), `bind` (base64, when the challenge had one).
+   *
    * @param {string|{attestation: string}} jwt
    * @param {object} [opts]
    * @param {string|Uint8Array} [opts.crt]  The device certificate
-   * @returns {Promise<{status: 'valid'|'valid_unverified'|'invalid', expired?: boolean}>}
+   * @param {string} [opts.challenge]  challenge()'s `challenge`, 32 hex
+   * @returns {Promise<{status: 'valid'|'valid_unverified'|'invalid', expired?: boolean, challenge?: 'unknown',
+   *          pop?: 'signature'|'mac'|'export'|'none', skid?: string, key?: {kid: string, type: string, pubkey: string},
+   *          bind?: string}>}
    */
-  async validate(jwt, { crt = null } = {}) {
+  async validate(jwt, { crt = null, challenge = null } = {}) {
+    if (challenge !== null && !/^[0-9a-f]{32}$/i.test(String(challenge))) throw new HemError('validate: challenge is 32 hex characters', { code: 'invalid_arg' });
     const body = { jwt: attestationText(jwt) };
     if (crt) body.crt = crt instanceof Uint8Array ? toB64(crt) : crt;
+    if (challenge) body.challenge = challenge;
     return this.#req('POST', '/v1/device/validate', body);
   }
 
@@ -4446,5 +4885,5 @@ class Attest {
   }
 }
 
-export { Attest, BIP39_WORDS, Broker, ENCEDO_DEVICE_CA_SHA256, ENCEDO_ROOT_SHA256, HEM, HemError, REQUIRED_SCOPES, entropyToMnemonic, generateMnemonic, jwtParse, mnemonicToEntropy, pairingCode, validateMnemonic, verifyLog, verifyLoggerKey };
+export { Attest, BIP39_WORDS, Broker, ENCEDO_DEVICE_CA_SHA256, ENCEDO_ROOT_SHA256, HEM, HemError, REQUIRED_SCOPES, entropyToMnemonic, generateMnemonic, hpkeSendExport, jwtParse, mnemonicToEntropy, pairingCode, validateMnemonic, verifyLog, verifyLoggerKey };
 //# sourceMappingURL=hem-sdk.browser.js.map

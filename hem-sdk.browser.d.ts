@@ -534,21 +534,36 @@ export interface AttestRequest {
   popArgs?: { verifierEphPub?: Uint8Array; ciphertext?: Uint8Array; enc?: Uint8Array };
 }
 
-/** What Attest.prepare() keeps for Attest.verify(); holds the verifier's ephemeral private key for an ECDH PoP. */
+/** A key type a PoP method takes: 'ecdh' NIST / secp256k1 / X25519 / X448, 'kem' ML-KEM, 'hpke' the HPKE-mode types. */
+export type AttestEcdhType = 'SECP256R1' | 'SECP384R1' | 'SECP521R1' | 'SECP256K1' | 'CURVE25519' | 'CURVE448';
+export type AttestKemType = 'MLKEM512' | 'MLKEM768' | 'MLKEM1024';
+export type AttestHpkeType = 'SECP256R1' | 'SECP384R1' | 'SECP521R1' | 'CURVE25519' | 'CURVE448' | AttestKemType;
+export type AttestPopMethod = 'sig' | 'ecdh' | 'kem' | 'hpke';
+
+/** What Attest.prepare() keeps for Attest.verify(). The verifier's secrets in it are non-extractable CryptoKeys (secp256k1: a closure). Opaque beyond aud / nonce / kid / pop. */
 export interface AttestState {
   aud: string;
   nonce: Uint8Array;
   kid: string | null;
-  pop: 'sig' | 'ecdh' | null;
+  pop: AttestPopMethod | null;
+  /** The key type, for 'ecdh' / 'kem' / 'hpke'. */
+  type?: string;
+  /** The older name of type ('ecdh'). */
   curve?: string;
-  ephPriv?: CryptoKey;
+  /** 'kem' / 'hpke': the public key the PoP was made for; the token must name it. */
+  pubkey?: Uint8Array;
+  ephPriv?: CryptoKey | ((peer: Uint8Array) => Uint8Array);
   ephPub?: Uint8Array;
+  macKey?: CryptoKey;
+  ctHash?: Uint8Array;
+  hpke?: object;
 }
 
 export interface AttestVerification {
   /** Every check passed - a PoP that could not be checked here ('pop_unsupported') is not ok. */
   ok: boolean;
-  /** Names of the failed checks: format, alg, typ, jwk, kid, signature, iss, times, jti, device, aud, nonce, key, pop, pop_unsupported, auth, org, age. */
+  /** Names of the failed checks: format, alg, typ, jwk, kid, signature, iss, times, jti, device, aud, nonce, key, pop, pop_unsupported, auth, org, age.
+   *  'key': another kid - or, for 'kem' / 'hpke', another public key - than the challenge's. */
   failed: string[];
   /** Past exp + leeway; reported, not failed. */
   expired: boolean;
@@ -559,7 +574,7 @@ export interface AttestVerification {
   point: Uint8Array | null;
   header: Record<string, any> | null;
   claims: Record<string, any> | null;
-  pop: { method: 'signature' | 'mac' | null; result: 'ok' | 'fail' | 'unsupported' | 'none' };
+  pop: { method: 'signature' | 'mac' | 'export' | null; result: 'ok' | 'fail' | 'unsupported' | 'none' };
   /** The login context of the token behind the request (FW 1.3, DEV-511); null without one. */
   auth: AttestAuth | null;
 }
@@ -603,18 +618,47 @@ export interface HemTokenClaims {
   actx?: Record<string, any>;
 }
 
+/** attest.encedo.com's verdict (POST /v1/device/validate). The fields after `expired` come only with a challenge. */
+export interface AttestValidation {
+  status: 'valid' | 'valid_unverified' | 'invalid';
+  /** Past exp; with a challenge reported, not failed (freshness comes from the challenge). */
+  expired?: boolean;
+  /** The challenge was unknown, expired or used. */
+  challenge?: 'unknown';
+  /** Which PoP was checked. */
+  pop?: 'signature' | 'mac' | 'export' | 'none';
+  /** Hex SHA-1 of 04 || x || y of the device key. */
+  skid?: string;
+  /** The token's key block: kid, type, pubkey (base64, the key.pubkey.primary form). */
+  key?: { kid: string; type: string; pubkey: string };
+  /** base64, when the challenge had one. */
+  bind?: string;
+}
+
+/**
+ * HPKE (RFC 9180) Base mode sender, export only: SetupBaseS(pkR, info) then Export(exporterContext, length).
+ * KEMs as hpkeSeal() names them, without X-Wing; NIST keys may be compressed. X448 / ML-KEM need them in
+ * WebCrypto (Node 24.7+, no browser so far), else HemError 'unsupported'. `aead` only names the suite (default export-only).
+ */
+export declare function hpkeSendExport(recipient: { pubkey: Uint8Array; kem: 'DHKEM-P256' | 'DHKEM-P384' | 'DHKEM-P521' | 'DHKEM-X25519' | 'DHKEM-X448' | 'MLKEM512' | 'MLKEM768' | 'MLKEM1024' },
+  info: Uint8Array | string, exporterContext: Uint8Array | string, length: number,
+  opts?: { kdf?: 'HKDF-SHA256' | 'HKDF-SHA384' | 'HKDF-SHA512' | null; aead?: 'AES128-GCM' | 'AES256-GCM' | 'CHACHA20-POLY1305' | 'EXPORT_ONLY' }): Promise<{ enc: Uint8Array; secret: Uint8Array }>;
+
 /**
  * Attestation, in three levels: verify() (the token and its PoP, no network),
  * verifyDevice() (the device certificate chains to the pinned Encedo root),
- * validate() (attest.encedo.com: registry and revocation).
+ * validate() (attest.encedo.com: registry and revocation; with challenge() every PoP).
  */
 export declare class Attest {
   constructor(url?: string, opts?: { debug?: boolean });
   readonly url: string;
-  /** A challenge: `request` for hem.attest(), `state` for verify(). PoP 'sig' or 'ecdh' (curve: SECP256R1/384R1/521R1, CURVE25519); KEM / HPKE TBD. */
-  static prepare(args: { aud: string; kid?: string | null; includeMetadata?: boolean; pop?: 'sig' | 'ecdh' | null;
-    curve?: 'SECP256R1' | 'SECP384R1' | 'SECP521R1' | 'CURVE25519' | null }): Promise<{ request: AttestRequest; state: AttestState }>;
-  /** Level 1. PoP checked here: signatures of P-256/384/521 and Ed25519, ECDH-MAC of P-256/384/521 and X25519. */
+  /** A challenge checked here: `request` for hem.attest(), `state` for verify(). PoP 'sig' (type from the token), 'ecdh' (type),
+   *  'kem' / 'hpke' (type and pubkey, as the HEM gives it). X448 / ML-KEM missing from the runtime: HemError 'unsupported' - use challenge(). */
+  static prepare(args: { aud: string; kid?: string | null; includeMetadata?: boolean; pop?: AttestPopMethod | null;
+    type?: AttestEcdhType | AttestKemType | AttestHpkeType | null; pubkey?: Uint8Array | null;
+    /** The older name of type. */ curve?: AttestEcdhType | null }): Promise<{ request: AttestRequest; state: AttestState }>;
+  /** Level 1. PoP checked here: signatures of P-256/384/521, secp256k1, Ed25519, Ed448 and ML-DSA; ECDH-MAC of P-256/384/521, secp256k1,
+   *  X25519, X448; KEM-MAC of ML-KEM; HPKE export. Ed448 / ML-DSA missing from the runtime: 'pop_unsupported'. */
   static verify(jwt: string | { attestation: string }, state?: AttestState | null, opts?: { now?: number; leeway?: number;
     /** Fail 'auth' without a login context. */ requireAuth?: boolean;
     /** Fail 'org' unless the login came from this Origin (exact). */ org?: string | null;
@@ -625,8 +669,12 @@ export declare class Attest {
     deviceCaSha256?: readonly string[] }): Promise<{
     ok: boolean; chain: string[]; reason?: 'certificate' | 'key' | 'issuer' | 'signature' | 'not_device' | 'root';
   }>;
-  /** Level 2: attest.encedo.com's verdict. */
-  validate(jwt: string | { attestation: string }, opts?: { crt?: string | Uint8Array | null }): Promise<{ status: 'valid' | 'valid_unverified' | 'invalid'; expired?: boolean }>;
+  /** Level 2 with a challenge: attest.encedo.com makes the request (pass `request` to hem.attest()) and checks every PoP in validate().
+   *  Lives 300 s, used once; http_429 per-IP limit, http_503 too many open. `bind`: 1..64 B bound into the nonce, echoed by validate(). */
+  challenge(args: { aud: string; kid?: string | null; pop?: AttestPopMethod | null; type?: AttestEcdhType | AttestKemType | AttestHpkeType | null;
+    pubkey?: Uint8Array | null; bind?: Uint8Array | null; includeMetadata?: boolean }): Promise<{ challenge: string; expires: number; request: AttestRequest }>;
+  /** Level 2: attest.encedo.com's verdict; with `challenge` also nonce, aud, the key and its PoP (the challenge is used up). */
+  validate(jwt: string | { attestation: string }, opts?: { crt?: string | Uint8Array | null; challenge?: string | null }): Promise<AttestValidation>;
   /** Whether Encedo knows the device key (SKID, 40 or 64 hex). */
   skidKnown(skid: string): Promise<boolean>;
   /** The Encedo CA certificates, fetched once. */

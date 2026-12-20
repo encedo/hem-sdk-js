@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import nodeCrypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { HEM, Broker, Attest, HemError, REQUIRED_SCOPES, jwtParse, pairingCode, verifyLog, verifyLoggerKey, generateMnemonic, entropyToMnemonic, mnemonicToEntropy, validateMnemonic, BIP39_WORDS } from '../hem-sdk.js';
+import { HEM, Broker, Attest, HemError, REQUIRED_SCOPES, jwtParse, pairingCode, verifyLog, verifyLoggerKey, generateMnemonic, entropyToMnemonic, mnemonicToEntropy, validateMnemonic, BIP39_WORDS, hpkeSendExport } from '../hem-sdk.js';
 
 const b64 = (bytes) => Buffer.from(bytes).toString('base64');
 const b64url = (bytes) => Buffer.from(bytes).toString('base64url');
@@ -19,6 +19,7 @@ const json = (res, status, body) => {
   res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(body === undefined ? '' : JSON.stringify(body));
 };
+const strBytes = (s) => new Uint8Array(Buffer.from(s));
 const fakeJwt = (payload) => `${b64url(Buffer.from('{"alg":"HS256"}'))}.${b64url(Buffer.from(JSON.stringify(payload)))}.sig`;
 
 // ---- mock state ----------------------------------------------------------------
@@ -198,6 +199,19 @@ async function handle(req, res) {
   if (path.startsWith('/dev/api/logger/')) { res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end(state.logText); }
 
   // ---- attest.encedo.com -------------------------------------------------------
+  if (path === '/att/v1/device/challenge') {
+    // the challenge mode of attest.encedo.com (not live yet): what it answers, as specified
+    if (state.attestBusy) return json(res, 503, { error: 'busy' });
+    const popArgs = { sig: {}, ecdh: { verifier_eph_pub: b64(Buffer.alloc(33, 2)) }, kem: { ciphertext: b64(Buffer.alloc(1088, 3)) }, hpke: { enc: b64(Buffer.alloc(32, 4)) } };
+    const request = { nonce: b64(Buffer.alloc(32, 1)), aud: body.aud };
+    if (body.kid) request.kid = body.kid;
+    if (body.pop) request.pop_args = popArgs[body.pop];
+    return json(res, 200, { challenge: '0123456789abcdef0123456789abcdef', expires: 1797784000, request });
+  }
+  if (path === '/att/v1/device/validate' && body.challenge) {
+    if (body.challenge !== '0123456789abcdef0123456789abcdef') return json(res, 200, { status: 'invalid', challenge: 'unknown' });
+    return json(res, 200, { status: 'valid', expired: true, pop: 'export', skid: 'ab'.repeat(20), key: { kid: '00112233445566778899aabbccddeeff', type: 'CURVE25519', pubkey: b64(Buffer.alloc(32, 9)) }, bind: b64(Buffer.from('wg-pub')) });
+  }
   if (path === '/att/v1/device/validate') return json(res, 200, { status: 'valid', expired: false });
   if (path.startsWith('/att/v1/device/skid/')) return json(res, 200, { known: true });
   if (path === '/att/v1/device/pki') {
@@ -1297,54 +1311,279 @@ test('Attest.verify: the login context (auth block, DEV-511)', async () => {
   }
 });
 
-test('Attest.verify: ECDSA signature PoP on P-384 / P-521 (compressed keys), the rest TBD', async () => {
-  for (const [type, curve, hash, size] of [['SECP384R1', 'P-384', 'SHA-384', 48], ['SECP521R1', 'P-521', 'SHA-512', 66], ['SECP256R1', 'P-256', 'SHA-256', 32]]) {
+// A runtime without some WebCrypto algorithms (a browser): the SDK must say 'unsupported', not fail.
+async function withoutAlgs(names, fn) {
+  const s = crypto.subtle;
+  const saved = { importKey: s.importKey, generateKey: s.generateKey, encapsulateBits: s.encapsulateBits };
+  const name = (a) => (typeof a === 'string' ? a : a?.name);
+  const refuse = () => { throw new DOMException('Unrecognized algorithm name', 'NotSupportedError'); };
+  s.importKey = function (fmt, data, alg, ...rest) { if (names.includes(name(alg))) refuse(); return saved.importKey.call(this, fmt, data, alg, ...rest); };
+  s.generateKey = function (alg, ...rest) { if (names.includes(name(alg))) refuse(); return saved.generateKey.call(this, alg, ...rest); };
+  if (names.some((n) => n.startsWith('ML-KEM'))) s.encapsulateBits = undefined;
+  try { return await fn(); } finally { delete s.importKey; delete s.generateKey; delete s.encapsulateBits; }
+}
+
+test('Attest.verify: signature PoP of every key type that signs (NIST, secp256k1, Ed25519, Ed448, ML-DSA)', async () => {
+  const sign = async (type, canonOf) => {
+    if (type.startsWith('SECP')) {
+      const crv = { SECP256R1: 'P-256', SECP384R1: 'P-384', SECP521R1: 'P-521', SECP256K1: 'secp256k1' }[type];
+      const hash = { SECP256R1: 'sha256', SECP384R1: 'sha384', SECP521R1: 'sha512', SECP256K1: 'sha256' }[type];
+      const kp = nodeCrypto.generateKeyPairSync('ec', { namedCurve: crv });
+      const jwk = kp.publicKey.export({ format: 'jwk' });
+      const y = Buffer.from(jwk.y, 'base64url');
+      const pub = Buffer.concat([Buffer.from([2 | (y[y.length - 1] & 1)]), Buffer.from(jwk.x, 'base64url')]);
+      return { pub, sig: nodeCrypto.sign(hash, canonOf(pub), { key: kp.privateKey, dsaEncoding: 'ieee-p1363' }) };
+    }
+    const name = { ED25519: 'Ed25519', ED448: 'Ed448', MLDSA44: 'ML-DSA-44', MLDSA65: 'ML-DSA-65', MLDSA87: 'ML-DSA-87' }[type];
+    const k = await crypto.subtle.generateKey({ name }, true, ['sign', 'verify']);
+    const pub = new Uint8Array(await crypto.subtle.exportKey(name.startsWith('ML') ? 'raw-public' : 'raw', k.publicKey));
+    return { pub, sig: new Uint8Array(await crypto.subtle.sign({ name }, k.privateKey, canonOf(pub))) };
+  };
+  for (const type of ['SECP256R1', 'SECP384R1', 'SECP521R1', 'SECP256K1', 'ED25519', 'ED448', 'MLDSA44', 'MLDSA65', 'MLDSA87']) {
     const { state } = await Attest.prepare({ aud: 'a', kid: '00112233445566778899aabbccddeeff', pop: 'sig' });
-    const k = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: curve }, true, ['sign', 'verify']);
-    const raw = new Uint8Array(await crypto.subtle.exportKey('raw', k.publicKey));
-    const compressed = Buffer.concat([Buffer.from([2 | (raw[raw.length - 1] & 1)]), raw.subarray(1, 1 + size)]);
-    const canon = Buffer.concat([u16(Buffer.from('encedo-attest-pop:v1:sig')), u16(Buffer.from('a')), u16(compressed), u16(state.nonce)]);
-    const sig = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash }, k.privateKey, canon));
-    const key = { kid: state.kid, type, modes: ['ExDSA'], pubkey: { primary: b64(compressed) } };
-    const r = await Attest.verify((await deviceToken({ state, key, pop: { signature: b64(sig) } })).jwt, state);
+    const canonOf = (pub) => Buffer.concat([u16(Buffer.from('encedo-attest-pop:v1:sig')), u16(Buffer.from('a')), u16(pub), u16(state.nonce)]);
+    const { pub, sig } = await sign(type, canonOf);
+    const key = { kid: state.kid, type, modes: ['ExDSA'], pubkey: { primary: b64(pub) } };
+    const { jwt } = await deviceToken({ state, key, pop: { signature: b64(sig) } });
+    const r = await Attest.verify(jwt, state);
     assert.deepEqual(r.pop, { method: 'signature', result: 'ok' }, type);
+    assert.equal(r.ok, true, type);
+    if (type === 'MLDSA65' || type === 'ED448') {
+      // a browser has neither: not checked here is not ok
+      const r2 = await withoutAlgs(['ML-DSA-65', 'Ed448'], () => Attest.verify(jwt, state));
+      assert.deepEqual(r2.pop, { method: 'signature', result: 'unsupported' }, type);
+      assert.deepEqual(r2.failed, ['pop_unsupported'], 'not checked is not ok');
+    }
+    sig[sig.length >> 1] ^= 1;
+    assert.deepEqual((await Attest.verify((await deviceToken({ state, key, pop: { signature: b64(sig) } })).jwt, state)).pop.result, 'fail', `${type}: a changed signature`);
   }
+  // a key whose public part is not a point fails the PoP, verify does not throw
   const { state } = await Attest.prepare({ aud: 'a', kid: '00112233445566778899aabbccddeeff', pop: 'sig' });
-  const key = { kid: state.kid, type: 'MLDSA65', modes: ['MLDSA'], pubkey: { primary: b64(new Uint8Array(1952)) } };
-  const r = await Attest.verify((await deviceToken({ state, key, pop: { signature: b64(new Uint8Array(3309)) } })).jwt, state);
-  assert.deepEqual(r.pop, { method: 'signature', result: 'unsupported' });
-  assert.deepEqual(r.failed, ['pop_unsupported'], 'not checked is not ok');
+  const key = { kid: state.kid, type: 'SECP256K1', modes: ['ExDSA'], pubkey: { primary: b64(Buffer.concat([Buffer.from([2]), Buffer.alloc(32, 0xff)])) } };
+  assert.deepEqual((await Attest.verify((await deviceToken({ state, key, pop: { signature: b64(new Uint8Array(64)) } })).jwt, state)).pop.result, 'fail');
 });
 
-test('Attest.verify: ECDH-MAC PoP on X25519 and P-256', async () => {
-  for (const curve of ['CURVE25519', 'SECP256R1']) {
-    const { request, state } = await Attest.prepare({ aud: 'vpn', kid: '00112233445566778899aabbccddeeff', pop: 'ecdh', curve });
+test('Attest.verify: ECDH-MAC PoP of every key type that agrees (NIST, secp256k1, X25519, X448)', async () => {
+  for (const type of ['CURVE25519', 'CURVE448', 'SECP256R1', 'SECP384R1', 'SECP521R1', 'SECP256K1']) {
+    const { request, state } = await Attest.prepare({ aud: 'vpn', kid: '00112233445566778899aabbccddeeff', pop: 'ecdh', type });
     assert.deepEqual(request.popArgs.verifierEphPub, state.ephPub);
     // The device side, by node:crypto: its key pair, the shared secret with our ephemeral key, the MAC.
     let devPub, ss;
-    if (curve === 'CURVE25519') {
-      const kp = nodeCrypto.generateKeyPairSync('x25519');
-      devPub = kp.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
-      const eph = nodeCrypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b656e032100', 'hex'), state.ephPub]), format: 'der', type: 'spki' });
+    if (type === 'CURVE25519' || type === 'CURVE448') {
+      const [alg, spki, n] = type === 'CURVE25519' ? ['x25519', '302a300506032b656e032100', 32] : ['x448', '3042300506032b656f033900', 56];
+      const kp = nodeCrypto.generateKeyPairSync(alg);
+      devPub = kp.publicKey.export({ format: 'der', type: 'spki' }).subarray(-n);
+      assert.equal(state.ephPub.length, n);
+      const eph = nodeCrypto.createPublicKey({ key: Buffer.concat([Buffer.from(spki, 'hex'), state.ephPub]), format: 'der', type: 'spki' });
       ss = nodeCrypto.diffieHellman({ privateKey: kp.privateKey, publicKey: eph });
     } else {
-      const ecdh = nodeCrypto.createECDH('prime256v1');
+      const ecdh = nodeCrypto.createECDH({ SECP256R1: 'prime256v1', SECP384R1: 'secp384r1', SECP521R1: 'secp521r1', SECP256K1: 'secp256k1' }[type]);
       ecdh.generateKeys();
       devPub = ecdh.getPublicKey(null, 'compressed');
-      ss = ecdh.computeSecret(Buffer.from(state.ephPub));       // our key comes compressed, as the API wants it
+      assert.equal(state.ephPub.length, devPub.length, 'our key comes compressed, as the API wants it');
+      ss = ecdh.computeSecret(Buffer.from(state.ephPub));
     }
     const info = Buffer.concat([u16(Buffer.from('encedo-attest-pop:v1:ecdh')), u16(Buffer.from('vpn')), u16(devPub)]);
     const macKey = Buffer.from(nodeCrypto.hkdfSync('sha256', ss, state.nonce, info, 32));
     const mac = nodeCrypto.createHmac('sha256', macKey).update(Buffer.concat([info, u16(state.nonce), u16(state.ephPub)])).digest();
-    const key = { kid: state.kid, type: curve, modes: ['ECDH'], pubkey: { primary: b64(devPub) } };
+    const key = { kid: state.kid, type, modes: ['ECDH'], pubkey: { primary: b64(devPub) } };
     const r = await Attest.verify((await deviceToken({ state, key, pop: { mac: b64(mac) } })).jwt, state);
-    assert.deepEqual(r.pop, { method: 'mac', result: 'ok' }, curve);
+    assert.deepEqual(r.pop, { method: 'mac', result: 'ok' }, type);
     assert.equal(r.ok, true);
     mac[0] ^= 1;
     assert.deepEqual((await Attest.verify((await deviceToken({ state, key, pop: { mac: b64(mac) } })).jwt, state)).pop, { method: 'mac', result: 'fail' });
   }
-  await assert.rejects(Attest.prepare({ aud: 'a', kid: '00112233445566778899aabbccddeeff', pop: 'ecdh', curve: 'CURVE448' }), (e) => e.code === 'invalid_arg');
+  const old = await Attest.prepare({ aud: 'a', kid: '00112233445566778899aabbccddeeff', pop: 'ecdh', curve: 'CURVE25519' });
+  assert.equal(old.state.type, 'CURVE25519', 'curve: the older name of type, still taken');
+  await assert.rejects(Attest.prepare({ aud: 'a', kid: '00112233445566778899aabbccddeeff', pop: 'ecdh', type: 'ED25519' }), (e) => e.code === 'invalid_arg', 'ED25519 proves by signature');
+  await assert.rejects(Attest.prepare({ aud: 'a', kid: '00112233445566778899aabbccddeeff', pop: 'ecdh', type: 'CURVE25519', curve: 'CURVE448' }), (e) => e.code === 'invalid_arg');
   await assert.rejects(Attest.prepare({ aud: 'a', pop: 'sig' }), (e) => e.code === 'invalid_arg', 'a PoP needs a key');
+  await assert.rejects(withoutAlgs(['X448'], () => Attest.prepare({ aud: 'a', kid: '00112233445566778899aabbccddeeff', pop: 'ecdh', type: 'CURVE448' })),
+    (e) => e.code === 'unsupported' && /challenge/.test(e.message), 'no X448 (a browser): unsupported, with the way out');
+});
+
+test('Attest.prepare / verify: KEM-MAC PoP of ML-KEM-512/768/1024', async () => {
+  for (const [type, name, ctLen] of [['MLKEM512', 'ML-KEM-512', 768], ['MLKEM768', 'ML-KEM-768', 1088], ['MLKEM1024', 'ML-KEM-1024', 1568]]) {
+    const kp = await crypto.subtle.generateKey({ name }, true, ['encapsulateBits', 'decapsulateBits']);
+    const pubkey = new Uint8Array(await crypto.subtle.exportKey('raw-public', kp.publicKey));
+    const kid = '00112233445566778899aabbccddeeff';
+    const { request, state } = await Attest.prepare({ aud: 'pq', kid, pop: 'kem', type, pubkey });
+    assert.equal(request.popArgs.ciphertext.length, ctLen);
+    assert.equal(state.macKey.extractable, false, 'only a non-extractable MAC key is kept');
+    const hem = mk();
+    await hem.attest(await hem.authorizePassword('correct horse', `keymgmt:use:${kid}`), request);
+    assert.deepEqual(mockLog().at(-1).body.pop_args, { ciphertext: b64(request.popArgs.ciphertext) });
+
+    // The device: decapsulate, MAC over prefix | aud | pubkey (= info) || nonce | SHA-256(ciphertext).
+    const ss = Buffer.from(await crypto.subtle.decapsulateBits({ name }, kp.privateKey, request.popArgs.ciphertext));
+    const info = Buffer.concat([u16(Buffer.from('encedo-attest-pop:v1:kem')), u16(Buffer.from('pq')), u16(pubkey)]);
+    const macKey = nodeCrypto.createHmac('sha256', nodeCrypto.createHmac('sha256', state.nonce).update(ss).digest()).update(Buffer.concat([info, Buffer.from([1])])).digest();   // HKDF by hand: node's caps info at 1024 B
+    const ctHash = nodeCrypto.createHash('sha256').update(request.popArgs.ciphertext).digest();
+    const mac = nodeCrypto.createHmac('sha256', macKey).update(Buffer.concat([info, u16(state.nonce), u16(ctHash)])).digest();
+    const key = { kid, type, modes: ['MLKEM'], pubkey: { primary: b64(pubkey) } };
+    const r = await Attest.verify((await deviceToken({ state, key, pop: { mac: b64(mac) } })).jwt, state);
+    assert.deepEqual(r.failed, [], type);
+    assert.deepEqual(r.pop, { method: 'mac', result: 'ok' });
+
+    const other = new Uint8Array(pubkey); other[7] ^= 1;
+    assert.deepEqual((await Attest.verify((await deviceToken({ state, key: { ...key, pubkey: { primary: b64(other) } }, pop: { mac: b64(mac) } })).jwt, state)).failed,
+      ['key'], 'the token names another public key than the one we encapsulated to');
+    mac[31] ^= 1;
+    assert.deepEqual((await Attest.verify((await deviceToken({ state, key, pop: { mac: b64(mac) } })).jwt, state)).failed, ['pop']);
+  }
+  const kid = '00112233445566778899aabbccddeeff';
+  await assert.rejects(Attest.prepare({ aud: 'a', kid, pop: 'kem', type: 'MLKEM768' }), (e) => e.code === 'invalid_arg', 'kem needs the pubkey');
+  await assert.rejects(Attest.prepare({ aud: 'a', kid, pop: 'kem', type: 'MLKEM768', pubkey: new Uint8Array(800) }), (e) => e.code === 'invalid_arg', 'a 512 key as 768');
+  await assert.rejects(Attest.prepare({ aud: 'a', kid, pop: 'kem', type: 'X25519', pubkey: new Uint8Array(32) }), (e) => e.code === 'invalid_arg');
+  await assert.rejects(withoutAlgs(['ML-KEM-768'], () => Attest.prepare({ aud: 'a', kid, pop: 'kem', type: 'MLKEM768', pubkey: new Uint8Array(1184) })),
+    (e) => e.code === 'unsupported', 'no ML-KEM (a browser, Node < 24.7): unsupported');
+});
+
+// ---- HPKE: the recipient side, written here on node:crypto, independent of the SDK -------------
+const HPKE_T = {
+  0x10: { hash: 'sha256', ns: 32, crv: 'P-256', n: 32 }, 0x11: { hash: 'sha384', ns: 48, crv: 'P-384', n: 48 }, 0x12: { hash: 'sha512', ns: 64, crv: 'P-521', n: 66 },
+  0x20: { hash: 'sha256', ns: 32, okp: 'X25519' }, 0x21: { hash: 'sha512', ns: 64, okp: 'X448' },
+  0x40: { mlkem: 'ML-KEM-512' }, 0x41: { mlkem: 'ML-KEM-768' }, 0x42: { mlkem: 'ML-KEM-1024' },
+};
+const KDF_T = { 1: 'sha256', 2: 'sha384', 3: 'sha512' };
+const be16 = (n) => Buffer.from([n >> 8, n & 0xff]);
+const hmacT = (h, key, data) => nodeCrypto.createHmac(h, key).update(data).digest();
+const lxT = (h, suite, salt, label, ikm) => hmacT(h, salt, Buffer.concat([Buffer.from('HPKE-v1'), suite, Buffer.from(label), ikm]));
+function leT(h, suite, prk, label, info, L) {
+  const full = Buffer.concat([be16(L), Buffer.from('HPKE-v1'), suite, Buffer.from(label), info]);
+  let t = Buffer.alloc(0), out = Buffer.alloc(0);
+  for (let i = 1; out.length < L; i++) { t = hmacT(h, prk, Buffer.concat([t, full, Buffer.from([i])])); out = Buffer.concat([out, t]); }
+  return out.subarray(0, L);
+}
+/** A recipient key: { pk (HPKE serialized), decap(enc) -> shared secret }; from the raw sk (and pk) of a vector or new. */
+async function hpkeRecipient(kemId, skRaw = null, pkRaw = null) {
+  const k = HPKE_T[kemId];
+  if (k.mlkem) {
+    let priv, pk;
+    if (skRaw) { priv = await crypto.subtle.importKey('raw-seed', skRaw, { name: k.mlkem }, false, ['decapsulateBits']); pk = pkRaw; } else {
+      const kp = await crypto.subtle.generateKey({ name: k.mlkem }, true, ['encapsulateBits', 'decapsulateBits']);
+      priv = kp.privateKey; pk = Buffer.from(await crypto.subtle.exportKey('raw-public', kp.publicKey));
+    }
+    return { pk, decap: async (enc) => Buffer.from(await crypto.subtle.decapsulateBits({ name: k.mlkem }, priv, enc)) };
+  }
+  let privateKey;
+  if (skRaw) {
+    const jwk = k.okp ? { kty: 'OKP', crv: k.okp, d: b64url(skRaw), x: b64url(pkRaw) }
+      : { kty: 'EC', crv: k.crv, d: b64url(skRaw), x: b64url(pkRaw.subarray(1, 1 + k.n)), y: b64url(pkRaw.subarray(1 + k.n)) };
+    privateKey = nodeCrypto.createPrivateKey({ key: jwk, format: 'jwk' });
+  } else {
+    privateKey = k.okp ? nodeCrypto.generateKeyPairSync(k.okp.toLowerCase()).privateKey : nodeCrypto.generateKeyPairSync('ec', { namedCurve: k.crv }).privateKey;
+  }
+  const jwk = privateKey.export({ format: 'jwk' });
+  const pk = k.okp ? Buffer.from(jwk.x, 'base64url') : Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x, 'base64url'), Buffer.from(jwk.y, 'base64url')]);
+  const pubOf = (raw) => nodeCrypto.createPublicKey({ format: 'jwk', key: k.okp ? { kty: 'OKP', crv: k.okp, x: b64url(raw) }
+    : { kty: 'EC', crv: k.crv, x: b64url(raw.subarray(1, 1 + k.n)), y: b64url(raw.subarray(1 + k.n)) } });
+  return {
+    pk, privateKey,
+    decap: async (enc) => {
+      const dh = nodeCrypto.diffieHellman({ privateKey, publicKey: pubOf(Buffer.from(enc)) });
+      const suite = Buffer.concat([Buffer.from('KEM'), be16(kemId)]);
+      return leT(k.hash, suite, lxT(k.hash, suite, Buffer.alloc(0), 'eae_prk', dh), 'shared_secret', Buffer.concat([enc, pk]), k.ns);
+    },
+  };
+}
+/** SetupBaseR + Export, from the KEM shared secret. */
+function hpkeExportT(kemId, kdfId, aeadId, ss, info, exporterContext, L) {
+  const h = KDF_T[kdfId];
+  const suite = Buffer.concat([Buffer.from('HPKE'), be16(kemId), be16(kdfId), be16(aeadId)]);
+  const ksc = Buffer.concat([Buffer.from([0]), lxT(h, suite, Buffer.alloc(0), 'psk_id_hash', Buffer.alloc(0)), lxT(h, suite, Buffer.alloc(0), 'info_hash', info)]);
+  const secret = lxT(h, suite, ss, 'secret', Buffer.alloc(0));
+  const exp = leT(h, suite, secret, 'exp', ksc, { sha256: 32, sha384: 48, sha512: 64 }[h]);
+  return { exp, value: leT(h, suite, exp, 'sec', exporterContext, L) };
+}
+const HPKE_VEC = JSON.parse(readFileSync(new URL('./hpke-vectors.json', import.meta.url), 'utf8'));
+const KEM_NAME = { 0x10: 'DHKEM-P256', 0x11: 'DHKEM-P384', 0x12: 'DHKEM-P521', 0x20: 'DHKEM-X25519', 0x21: 'DHKEM-X448', 0x40: 'MLKEM512', 0x41: 'MLKEM768', 0x42: 'MLKEM1024' };
+const KDF_NAME = { 1: 'HKDF-SHA256', 2: 'HKDF-SHA384', 3: 'HKDF-SHA512' };
+const AEAD_NAME = { 1: 'AES128-GCM', 2: 'AES256-GCM', 3: 'CHACHA20-POLY1305', 0xffff: 'EXPORT_ONLY' };
+
+/** Run fn with the sender's randomness fixed: the ephemeral DH key pair, or the ML-KEM encapsulation. */
+async function withFixedEphemeral({ ephPair = null, encap = null }, fn) {
+  const s = crypto.subtle;
+  if (ephPair) s.generateKey = async () => ephPair;
+  if (encap) s.encapsulateBits = async () => encap;
+  try { return await fn(); } finally { delete s.generateKey; delete s.encapsulateBits; }
+}
+
+test('hpkeSendExport matches the RFC 9180 test vectors (DHKEM P-256 / P-521 / X25519 / X448, every KDF and AEAD id)', async () => {
+  let n = 0;
+  for (const v of HPKE_VEC.rfc9180) {
+    const k = HPKE_T[v.kem_id];
+    const skE = bytes(v.skEm), pkE = bytes(v.enc);
+    const alg = k.okp ? { name: k.okp } : { name: 'ECDH', namedCurve: k.crv };
+    const jwk = k.okp ? { kty: 'OKP', crv: k.okp, d: b64url(skE), x: b64url(pkE) }
+      : { kty: 'EC', crv: k.crv, d: b64url(skE), x: b64url(pkE.subarray(1, 1 + k.n)), y: b64url(pkE.subarray(1 + k.n)) };
+    const ephPair = { privateKey: await crypto.subtle.importKey('jwk', jwk, alg, false, ['deriveBits']),
+      publicKey: await crypto.subtle.importKey('jwk', { ...jwk, d: undefined }, alg, true, []) };
+    for (const x of v.exports) {
+      const out = await withFixedEphemeral({ ephPair }, () => hpkeSendExport({ pubkey: bytes(v.pkRm), kem: KEM_NAME[v.kem_id] }, bytes(v.info),
+        bytes(x.exporter_context), x.L, { kdf: KDF_NAME[v.kdf_id], aead: AEAD_NAME[v.aead_id] }));
+      const what = `kem ${v.kem_id} kdf ${v.kdf_id} aead ${v.aead_id} ctx ${x.exporter_context}`;
+      assert.equal(hex(out.enc), v.enc, what);
+      assert.equal(hex(out.secret), x.exported_value, what);
+      n++;
+    }
+    // and the recipient written here agrees with the vector (it checks the SDK in the PoP round trips below)
+    const r = await hpkeRecipient(v.kem_id, bytes(v.skRm), bytes(v.pkRm));
+    const ss = await r.decap(bytes(v.enc));
+    assert.equal(hex(ss), v.shared_secret);
+    assert.equal(hex(hpkeExportT(v.kem_id, v.kdf_id, v.aead_id, ss, bytes(v.info), Buffer.alloc(0), 1).exp), v.exporter_secret);
+  }
+  assert.equal(n, 96);
+});
+
+test('hpkeSendExport matches the draft-ietf-hpke-pq vectors (ML-KEM-512 / 768 / 1024)', async () => {
+  for (const v of HPKE_VEC.hpke_pq) {
+    const r = await hpkeRecipient(v.kem_id, bytes(v.skRm), bytes(v.pkRm));
+    assert.equal(hex(await r.decap(bytes(v.enc))), v.shared_secret, `decap ${v.kem_id}`);
+    if (v.kem_only) continue;    // DHKEM(P-384) with SHAKE256: the recipient's KEM part only (P-384 is covered by the round trip)
+    for (const x of v.exports) {
+      const encap = { sharedKey: bytes(v.shared_secret).buffer, ciphertext: bytes(v.enc).buffer };
+      const out = await withFixedEphemeral({ encap }, () => hpkeSendExport({ pubkey: bytes(v.pkRm), kem: KEM_NAME[v.kem_id] }, bytes(v.info),
+        bytes(x.exporter_context), x.L, { kdf: KDF_NAME[v.kdf_id], aead: AEAD_NAME[v.aead_id] }));
+      assert.equal(hex(out.enc), v.enc);
+      assert.equal(hex(out.secret), x.exported_value, `kem ${v.kem_id} ctx ${x.exporter_context}`);
+    }
+  }
+  await assert.rejects(hpkeSendExport({ pubkey: new Uint8Array(1216), kem: 'X-Wing' }, '', 'x', 32), (e) => e.code === 'invalid_arg');
+  await assert.rejects(hpkeSendExport({ pubkey: new Uint8Array(32), kem: 'DHKEM-X25519' }, '', 'x', 0), (e) => e.code === 'invalid_arg');
+  await assert.rejects(hpkeSendExport({ pubkey: new Uint8Array(32), kem: 'DHKEM-X25519' }, '', 'x', 32), (e) => e.code === 'invalid_arg', 'an all-zero DH');
+  await assert.rejects(hpkeSendExport({ pubkey: new Uint8Array(32), kem: 'DHKEM-X25519' }, '', 'x', 32, { kdf: 'SHA1' }), (e) => e.code === 'invalid_arg');
+});
+
+test('Attest.prepare / verify: HPKE export PoP of every HPKE key type, the device side an independent recipient', async () => {
+  const kid = '00112233445566778899aabbccddeeff';
+  const hem = mk();
+  for (const [type, kemId, kdfId] of [['SECP256R1', 0x10, 1], ['SECP384R1', 0x11, 2], ['SECP521R1', 0x12, 3], ['CURVE25519', 0x20, 1], ['CURVE448', 0x21, 3],
+    ['MLKEM512', 0x40, 1], ['MLKEM768', 0x41, 1], ['MLKEM1024', 0x42, 3]]) {
+    const dev = await hpkeRecipient(kemId);
+    // key.pubkey.primary: NIST compressed (the HPKE pk is 04 || X || Y), the others as HPKE serializes them
+    const primary = HPKE_T[kemId].crv ? Buffer.concat([Buffer.from([2 | (dev.pk[dev.pk.length - 1] & 1)]), dev.pk.subarray(1, 1 + HPKE_T[kemId].n)]) : dev.pk;
+    const { request, state } = await Attest.prepare({ aud: 'hpke-rp', kid, pop: 'hpke', type, pubkey: new Uint8Array(primary) });
+    await hem.attest(await hem.authorizePassword('correct horse', `keymgmt:use:${kid}`), request);
+    assert.deepEqual(mockLog().at(-1).body.pop_args, { enc: b64(request.popArgs.enc) });
+
+    // The device: SetupBaseR(enc, info) with info = prefix | aud | pk (HPKE form) | nonce, Export("pop", 32).
+    const info = Buffer.concat([u16(Buffer.from('encedo-attest-pop:v1:hpke')), u16(Buffer.from('hpke-rp')), u16(dev.pk), u16(state.nonce)]);
+    const exp = hpkeExportT(kemId, kdfId, 0xffff, await dev.decap(request.popArgs.enc), info, Buffer.from('pop'), 32).value;
+    const key = { kid, type, modes: ['HPKE'], pubkey: { primary: b64(primary) } };
+    const r = await Attest.verify((await deviceToken({ state, key, pop: { export: b64(exp) } })).jwt, state);
+    assert.deepEqual(r.failed, [], type);
+    assert.deepEqual(r.pop, { method: 'export', result: 'ok' });
+    exp[0] ^= 1;
+    assert.deepEqual((await Attest.verify((await deviceToken({ state, key, pop: { export: b64(exp) } })).jwt, state)).pop, { method: 'export', result: 'fail' }, type);
+    assert.deepEqual((await Attest.verify((await deviceToken({ state, key, pop: { mac: b64(exp) } })).jwt, state)).failed, ['pop'], 'a mac where an export was asked for');
+  }
+  await assert.rejects(Attest.prepare({ aud: 'a', kid, pop: 'hpke', type: 'SECP256K1', pubkey: new Uint8Array(33) }), (e) => e.code === 'invalid_arg', 'secp256k1 is no HPKE key');
+  await assert.rejects(Attest.prepare({ aud: 'a', kid, pop: 'hpke', type: 'SECP256R1', pubkey: new Uint8Array(33) }), (e) => e.code === 'invalid_arg', 'not a point');
+  await assert.rejects(withoutAlgs(['X448'], () => Attest.prepare({ aud: 'a', kid, pop: 'hpke', type: 'CURVE448', pubkey: new Uint8Array(56).fill(9) })),
+    (e) => e.code === 'unsupported');
+  await assert.rejects(withoutAlgs(['ML-KEM-512'], () => Attest.prepare({ aud: 'a', kid, pop: 'hpke', type: 'MLKEM512', pubkey: new Uint8Array(800) })),
+    (e) => e.code === 'unsupported');
 });
 
 const pemDer = (pem) => Buffer.from(pem.replace(/-----[^-]+-----|\s/g, ''), 'base64');
@@ -1432,6 +1671,58 @@ test('Attest level 2: validate and skidKnown at attest.encedo.com', async () => 
   assert.equal(await attest.skidKnown('ABCDEF0123456789abcdef0123456789abcdef01'), true);
   assert.equal(mockLog().at(-1).path, '/att/v1/device/skid/abcdef0123456789abcdef0123456789abcdef01');
   await assert.rejects(attest.skidKnown('xyz'), (e) => e.code === 'invalid_arg');
+});
+
+test('Attest challenge mode: attest.encedo.com makes the request, the HEM answers it, validate checks it (stubbed service)', async () => {
+  const attest = new Attest(`${base}/att`);
+  const kid = '00112233445566778899AABBCCDDEEFF';
+  const pubkey = new Uint8Array(32).fill(9);
+  const c = await attest.challenge({ aud: 'wg-hub', kid, pop: 'hpke', type: 'CURVE25519', pubkey, bind: strBytes('wg-pub'), includeMetadata: true });
+  assert.deepEqual(mockLog().at(-1).body, { aud: 'wg-hub', kid, pop: 'hpke', type: 'CURVE25519', pubkey: b64(pubkey), bind: b64(strBytes('wg-pub')) });
+  assert.equal(c.challenge, '0123456789abcdef0123456789abcdef');
+  assert.equal(c.expires, 1797784000);
+  assert.deepEqual(c.request, { nonce: new Uint8Array(32).fill(1), aud: 'wg-hub', kid, includeMetadata: true, popArgs: { enc: new Uint8Array(32).fill(4) } });
+
+  // the request goes to the HEM as it is: the wire form is attest's own
+  const hem = mk();
+  await hem.attest(await hem.authorizePassword('correct horse', `keymgmt:use:${kid}`), c.request);
+  assert.deepEqual(mockLog().at(-1).body, { nonce: b64(new Uint8Array(32).fill(1)), aud: 'wg-hub', kid, include_metadata: true, pop_args: { enc: b64(new Uint8Array(32).fill(4)) } });
+
+  const v = await attest.validate({ attestation: 'J.W.T' }, { challenge: c.challenge });
+  assert.deepEqual(mockLog().at(-1).body, { jwt: 'J.W.T', challenge: c.challenge });
+  assert.equal(v.status, 'valid');
+  assert.equal(v.pop, 'export');
+  assert.deepEqual(v.key, { kid: '00112233445566778899aabbccddeeff', type: 'CURVE25519', pubkey: b64(pubkey) });
+  assert.equal(v.bind, b64(strBytes('wg-pub')));
+  assert.deepEqual(await attest.validate('J.W.T', { challenge: 'ffffffffffffffffffffffffffffffff' }), { status: 'invalid', challenge: 'unknown' });
+
+  // every PoP method: pop_args come back as bytes under the names hem.attest() takes
+  assert.deepEqual((await attest.challenge({ aud: 'a', kid, pop: 'sig' })).request.popArgs, {});
+  assert.deepEqual(mockLog().at(-1).body, { aud: 'a', kid, pop: 'sig' }, 'sig: no type, no pubkey');
+  assert.deepEqual((await attest.challenge({ aud: 'a', kid, pop: 'ecdh', type: 'SECP256K1' })).request.popArgs, { verifierEphPub: new Uint8Array(33).fill(2) });
+  assert.deepEqual(mockLog().at(-1).body, { aud: 'a', kid, pop: 'ecdh', type: 'SECP256K1' }, 'ecdh: no pubkey');
+  assert.deepEqual((await attest.challenge({ aud: 'a', kid, pop: 'kem', type: 'MLKEM768', pubkey: new Uint8Array(1184) })).request.popArgs, { ciphertext: new Uint8Array(1088).fill(3) });
+  const plain = await attest.challenge({ aud: 'a' });
+  assert.deepEqual(plain.request, { nonce: new Uint8Array(32).fill(1), aud: 'a' }, 'the device alone');
+
+  // checked before anything is sent
+  const bad = (args, why) => assert.rejects(attest.challenge(args), (e) => e.code === 'invalid_arg', why);
+  await bad({ aud: '' }, 'aud');
+  await bad({ aud: 'x'.repeat(65) }, 'aud too long');
+  await bad({ aud: 'ż' }, 'aud not ASCII');
+  await bad({ aud: 'a', pop: 'sig' }, 'pop without kid');
+  await bad({ aud: 'a', kid: 'K1', pop: 'sig' }, 'kid not hex');
+  await bad({ aud: 'a', kid, pop: 'ecdh' }, 'ecdh without type');
+  await bad({ aud: 'a', kid, pop: 'kem', type: 'MLKEM768' }, 'kem without pubkey');
+  await bad({ aud: 'a', kid, pop: 'hpke', type: 'SECP256K1', pubkey }, 'secp256k1 is no HPKE key');
+  await bad({ aud: 'a', kid, pop: 'mac' }, 'no such method');
+  await bad({ aud: 'a', bind: new Uint8Array(65) }, 'bind 1..64 B');
+  await assert.rejects(attest.validate('J.W.T', { challenge: 'nope' }), (e) => e.code === 'invalid_arg');
+
+  state.attestBusy = true;
+  try {
+    await assert.rejects(attest.challenge({ aud: 'a' }), (e) => e instanceof HemError && e.code === 'http_503' && e.data?.error === 'busy');
+  } finally { state.attestBusy = false; }
 });
 
 const VECTORS = [

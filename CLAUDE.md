@@ -297,6 +297,15 @@ Node 22 / 24 project, `import`, `require()` and `tsc --strict` (nodenext).
 ## Gotchas
 
 - Browser X25519 needs Chrome 113+ / Firefox 130+.
+- Attestation PoPs (2026-12-20): `Attest` checks every method the firmware
+  has, like hem-api-tester test_13. X448, Ed448, ML-DSA, ML-KEM come from Web
+  Crypto (Node 24.7+: 'raw-public' keys, `encapsulateBits`; no browser yet):
+  missing, they are `unsupported` and the way out is `attest.challenge()`
+  (attest.encedo.com checks the PoP). secp256k1 (no Web Crypto anywhere) and
+  HPKE (sender, export only) are written out in the SDK; HPKE is pinned by the
+  RFC 9180 / hpke-pq vectors in `test/hpke-vectors.json`. Node's Web Crypto
+  HKDF caps `info` at 1024 B, and a KEM PoP's info holds the ML-KEM key, so the
+  PoP MAC key is HKDF done on HMAC (`popMacKey`).
 - `mode` on a create, derive or import says what a key may do, and only the
   types that can do more than one thing take one (`KEY_MODES` in the source,
   from the API's key-type table): the NIST curves ECDH / ExDSA / both and

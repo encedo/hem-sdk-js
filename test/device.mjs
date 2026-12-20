@@ -263,13 +263,16 @@ await step('getAttestation with our nonce', async () => {
   ok(a.genuine.split('.').length === 4, 'genuine not nonce-bound');
   return `crt ${attCrt ? 'yes' : 'no (not provisioned)'}`;
 });
-for (const [name, pop, curve, key] of [['device only', null, null, null], ['Ed25519 sig PoP', 'sig', null, 'ed'], ['P-256 sig PoP', 'sig', null, 'p256'], ['X25519 ECDH-MAC PoP', 'ecdh', 'CURVE25519', 'x'], ['P-256 ECDH-MAC PoP', 'ecdh', 'SECP256R1', 'p256'], ['ML-DSA PoP (TBD)', 'sig', null, 'dsa']]) {
+const withDsa = typeof crypto.subtle.encapsulateBits === 'function';   // Node 24.7+: ML-DSA / ML-KEM in Web Crypto
+for (const [name, pop, type, key] of [['device only', null, null, null], ['Ed25519 sig PoP', 'sig', null, 'ed'], ['P-256 sig PoP', 'sig', null, 'p256'], ['X25519 ECDH-MAC PoP', 'ecdh', 'CURVE25519', 'x'], ['P-256 ECDH-MAC PoP', 'ecdh', 'SECP256R1', 'p256'], ['ML-DSA sig PoP', 'sig', null, 'dsa'], ['ML-KEM KEM-MAC PoP', 'kem', 'MLKEM768', 'kem'], ['X25519 HPKE export PoP', 'hpke', 'CURVE25519', 'xh']]) {
   await step(`attest + Attest.verify: ${name}`, async () => {
     const kid = key ? k[key].kid : null;
-    const { request, state } = await Attest.prepare({ aud: 'sdk-test', kid, pop, curve });
+    const pubkey = pop === 'kem' || pop === 'hpke' ? k[key].pubkey : null;
+    if (pop === 'kem' && !withDsa) return 'skipped: no ML-KEM in this runtime';
+    const { request, state } = await Attest.prepare({ aud: 'sdk-test', kid, pop, type, pubkey });
     const jwt = await hem.attest(kid ? await use(kid) : await tok('keymgmt:list'), request);
     const r = await Attest.verify(jwt, state);
-    if (key === 'dsa') { ok(r.pop.result === 'unsupported' && r.failed.join() === 'pop_unsupported', `got ${r.failed}`); return 'pop_unsupported as designed'; }
+    if (key === 'dsa' && !withDsa) { ok(r.pop.result === 'unsupported' && r.failed.join() === 'pop_unsupported', `got ${r.failed}`); return 'pop_unsupported: no ML-DSA in this runtime'; }
     ok(r.ok, `failed: ${r.failed}`);
     if (pop) ok(r.pop.result === 'ok', 'pop');
     if (!key && attCrt) {

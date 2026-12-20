@@ -12,6 +12,10 @@ shared secrets.
 - **Browser**: Chrome 113+ / Firefox 130+ (X25519 in the Web Crypto API).
 - **Node.js**: 22+ (global Web Crypto with X25519 / Ed25519; older lines are
   out of support). In Node every request goes through `node:https`, not `fetch`.
+- Checking an attestation PoP locally (`Attest.prepare` / `verify`) of an
+  X448, Ed448, ML-DSA or ML-KEM key needs those in Web Crypto: Node 24.7+ has
+  all four, browsers none so far. Without them the SDK throws / reports
+  `unsupported`; `attest.challenge()` has attest.encedo.com check them instead.
 
 ## Install
 
@@ -39,6 +43,7 @@ loads `hem-sdk.browser.js` as a module, as before.
 | `package.json` | npm package: `type: module`, `exports` (Node / browser / types), `engines`. |
 | `rollup.browser.config.js` | Rollup config for the browser bundle. |
 | `test/sdk.test.mjs` | End-to-end test against a mock device and broker (`node --test test/sdk.test.mjs`). |
+| `test/hpke-vectors.json` | RFC 9180 / draft-ietf-hpke-pq test vectors the HPKE sender is checked against. |
 
 Rebuild the browser bundle after changing `hem-sdk.js`:
 
@@ -108,8 +113,8 @@ The SDK wraps the HEM device REST API. Operations are grouped as:
 | **Audit log** | `getLoggerKey` (with a nonce of ours), `listLogFiles`, `getLogFile`, `verifyLogFile` |
 | **Cache** | `clearCache`, `clearKeys` |
 | **Broker** (`hem.broker`) | `checkin`, `session`, `eventNew`/`eventCheck`/`eventDelete`/`waitEvent`, `registerInit`/`registerCheck`/`registerFinalise`/`waitRegistration`, `subscribersList`/`subscribersDelete`/`subscribersTest`, `download`, `domainPredefs`/`domainTaken`/`domainRegister`/`domainStatus`/`waitDomain`, `provisioning`, `shareEmailPubkey` |
-| **Attestation** (`Attest`, `hem.attest`) | `Attest.prepare` (challenge), `hem.attest` (the device signs), `Attest.verify` (token + PoP, and the login context - `auth`, `org`, `age` - no network), `attest.verifyDevice` (certificate issued by a device CA, chain to the pinned Encedo root), `attest.validate` / `skidKnown` / `pki` (attest.encedo.com) |
-| **Helpers** (exported functions) | `verifyLog` (audit log, format v2, pure Web Crypto), `verifyLoggerKey` (the device signed the nonce it sent with the key, under the label `encedo-logger-key:v1:` - firmware with DEV-519), `jwtParse` |
+| **Attestation** (`Attest`, `hem.attest`) | `Attest.prepare` (challenge checked here), `hem.attest` (the device signs), `Attest.verify` (token + PoP - signature, ECDH-MAC, KEM-MAC, HPKE export, every key type the firmware has - and the login context - `auth`, `org`, `age` - no network), `attest.verifyDevice` (certificate issued by a device CA, chain to the pinned Encedo root), `attest.challenge` + `attest.validate(jwt, { challenge })` (attest.encedo.com makes the request and checks every PoP: a third party, and the way for a runtime without X448 / ML-KEM, i.e. a browser), `attest.validate` / `skidKnown` / `pki` (attest.encedo.com) |
+| **Helpers** (exported functions) | `verifyLog` (audit log, format v2, pure Web Crypto), `verifyLoggerKey` (the device signed the nonce it sent with the key, under the label `encedo-logger-key:v1:` - firmware with DEV-519), `jwtParse`, `hpkeSendExport` (RFC 9180 sender, export only, on Web Crypto) |
 
 ### The master secret
 
