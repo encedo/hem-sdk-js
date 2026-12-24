@@ -1237,6 +1237,11 @@ const b64OrNull = (v) => (typeof v === 'string' && v ? fromB64(v) : null);
  * @property {number|null} updated
  * @property {Uint8Array|null} pubkey  When the call asked for it (or getKeyPublicInfo)
  * @property {Uint8Array|null} der     Certificate records, getKeyPublicInfo only
+ * @property {boolean} enabled       FW 1.4: false for a disabled key (updateKey enabled); true on 1.3
+ * @property {number|null} nbf       FW 1.4: usable from (unix seconds), when set
+ * @property {number|null} exp       FW 1.4: usable until - after it only decryption and verification
+ * @property {{approvers: string[]}|null} policy  FW 1.4: signs only with the approval of one of these apps
+ *   (create and get answer it; flags then hold 'APPROVAL', 'POL' and 'DESCR_RO')
  */
 
 /**
@@ -1256,6 +1261,10 @@ function keyEntry(e) {
     updated: e.updated ?? null,
     pubkey: b64OrNull(e.pubkey),
     der: b64OrNull(e.der),
+    enabled: e.enabled !== false,
+    nbf: e.nbf ?? null,
+    exp: e.exp ?? null,
+    policy: Array.isArray(e.policy?.approvers) ? { approvers: [...e.policy.approvers] } : null,
   };
 }
 
@@ -1439,16 +1448,75 @@ const KEY_MODES = {
 /** What an import refuses (400): a flag that only a private key can have. */
 const NO_IMPORT_MODES = ['HPKE', 'ECDH_RAW', 'ECDH_RAW,ExDSA'];
 
-/** Throw `bad_mode` before the request when a mode does not fit the key type. */
+/** Names of `mode` that only the firmware sets (APPROVAL, POL with a policy) or that wait for a later one (TYPED): 400. */
+const DEVICE_ONLY_MODES = ['APPROVAL', 'POL', 'TYPED'];
+
+/**
+ * Throw `bad_mode` before the request when a mode does not fit the key type,
+ * and return what is sent: the usage part as KEY_MODES writes it, then
+ * 'DESCR_RO'. FW 1.4 (DEV-550): `mode` is a list of names in any order, each
+ * once; 'DESCR_RO' (DEV-548, a read-only description) goes with every type and
+ * needs firmware 1.4 - `v14` says so.
+ *
+ * @returns {{mode: string|null, v14: boolean}}
+ */
 function checkMode(type, mode, { importing = false } = {}) {
-  if (!mode) return;
+  if (!mode) return { mode: null, v14: false };
+  const names = String(mode).split(',');
+  const bad = (what) => new HemError(what, { code: 'bad_mode' });
+  if (names.some((n) => !n) || new Set(names).size !== names.length) throw bad(`mode is a list of names separated by commas, each once: '${mode}'`);
+  const reserved = names.filter((n) => DEVICE_ONLY_MODES.includes(n));
+  if (reserved.length) throw bad(`mode ${reserved.join(', ')} is set by the module itself (APPROVAL, POL with a policy) or not yet taken (TYPED)`);
+  const ro = names.includes('DESCR_RO');
+  const usage = names.filter((n) => n !== 'DESCR_RO');
   const allowed = (KEY_MODES[type] ?? []).filter(m => !(importing && NO_IMPORT_MODES.includes(m)));
-  if (allowed.includes(mode)) return;
-  throw new HemError(
-    allowed.length
-      ? `A key of type ${type} takes mode ${allowed.map(m => `'${m}'`).join(', ')}, not '${mode}'`
-      : `A key of type ${type} takes no mode, got '${mode}'`,
-    { code: 'bad_mode' });
+  let picked = null;
+  if (usage.length) {
+    picked = allowed.find((m) => { const a = m.split(','); return a.length === usage.length && usage.every((n) => a.includes(n)); }) ?? null;
+    if (!picked) {
+      throw bad(allowed.length
+        ? `A key of type ${type} takes mode ${allowed.map(m => `'${m}'`).join(', ')}, not '${usage.join(',')}'`
+        : `A key of type ${type} takes no mode, got '${usage.join(',')}'`);
+    }
+  }
+  return { mode: [picked, ro ? 'DESCR_RO' : null].filter(Boolean).join(','), v14: ro };
+}
+
+/** The key types a policy with approvers is for: they sign and do nothing else (DEV-489). */
+function signsOnly(type, mode) {
+  const usage = (mode ?? '').split(',').filter((n) => n && n !== 'DESCR_RO');
+  if (/^SECP/.test(type)) return usage.length === 1 && usage[0] === 'ExDSA';
+  if (type === 'ED25519') return usage.every((n) => n === 'ExDSA');
+  return type === 'ED448' || /^MLDSA/.test(type);
+}
+
+/**
+ * The fields of FW 1.4 that a key gets when it is made and keeps for good:
+ * `nbf` / `exp` (unix seconds, at most 2147483647, exp after nbf; DEV-489)
+ * and for createKeyPair `policy` { approvers: [kid of a paired app, 1..8] }.
+ * Added to `body`; returns whether any was given (they need firmware 1.4).
+ */
+function applyKeyLimits(op, body, { nbf = null, exp = null, policy = null }, { allowPolicy = false, type = null, mode = null } = {}) {
+  const bad = (what) => new HemError(`${op}: ${what}`, { code: 'invalid_arg' });
+  const time = (v, name) => {
+    if (!(Number.isInteger(v) && v > 0 && v <= 2_147_483_647)) throw bad(`${name} is unix time in whole seconds, 1..2147483647`);
+    return v;
+  };
+  if (nbf !== null) body.nbf = time(nbf, 'nbf');
+  if (exp !== null) body.exp = time(exp, 'exp');
+  if (nbf !== null && exp !== null && exp <= nbf) throw bad('exp comes after nbf');
+  if (policy !== null) {
+    if (!allowPolicy) throw bad('a policy is given only to a key made with createKeyPair');
+    const approvers = policy?.approvers;
+    const keys = policy && typeof policy === 'object' ? Object.keys(policy) : [];
+    if (keys.length !== 1 || !Array.isArray(approvers) || approvers.length < 1 || approvers.length > 8
+      || !approvers.every((k) => typeof k === 'string' && KID_RE.test(k)) || new Set(approvers.map((k) => k.toLowerCase())).size !== approvers.length) {
+      throw bad('policy is { approvers: [the kid of a paired app, 1..8, each once] }');
+    }
+    if (!signsOnly(type, mode)) throw bad(`a policy is for a key that only signs (SECP* with mode ExDSA, ED25519 without ECDH, ED448, ML-DSA), not ${type}${mode ? ` mode ${mode}` : ''}`);
+    body.policy = { approvers: [...approvers] };
+  }
+  return nbf !== null || exp !== null || policy !== null;
 }
 
 // DEV-535: the scopes the device accepts for each call (firmware API reference
@@ -2291,6 +2359,11 @@ export class HEM {
    *                                ctx, cc_mode (0..15), policy (set once: 'raw_ecdh_enabled',
    *                                'pubkey_in_search', 'pubkey_in_list'), gen_csr. masterkey /
    *                                userkey are filled in and override any value passed here.
+   *                                Firmware 1.4 also: csr_key ('p-256' | 'p-384', the TLS key of
+   *                                gen_csr), allow_bridge, policy 'usbmode_disabled' /
+   *                                'fw_upgrade_disabled' (close the upgrade paths until a wipe) -
+   *                                csr_key p-384 and those policies throw `fw_unsupported` on
+   *                                firmware 1.3, which would ignore them.
    * @returns {Promise<{instanceid: string, token: string, csr?: string, genuine?: string,
    *          reboot_required?: boolean}>}  The token (system:config, 8 h) is also cached
    * @throws {HemError} `plain_http_login` against an `http://` base URL without
@@ -2298,6 +2371,11 @@ export class HEM {
    */
   async initialize(admin, userPassword, cfg = {}) {
     this.#refusePlainHttp('Initialisation');   // DEV-532: before any request
+    // Refused on 1.3 what it would ignore and the owner would count on: a P-384 key, a closed upgrade
+    // path. allow_bridge is not among them: the playground simulator (1.3.1) takes it (2026-12-18).
+    const later = (cfg.csr_key !== undefined && cfg.csr_key !== 'p-256' ? ['csr_key'] : [])
+      .concat((cfg.policy ?? []).filter((p) => p === 'usbmode_disabled' || p === 'fw_upgrade_disabled'));
+    if (later.length) await this.#needs('1.4.0', later.join(', '));
     // Phase 1 -- challenge
     const challenge = await this.#req('GET', `${this.#baseUrl}/api/auth/init`);
     // { eid: string (salt), spk: base64 (device X25519 pubkey), jti, exp }
@@ -2557,22 +2635,32 @@ export class HEM {
    * @param {string} type   'SECP256R1', 'ED25519', 'CURVE25519', 'MLKEM768',
    *                        'MLDSA65', 'SHA2-256', 'SHA1', 'AES256', ... (API key types)
    * @param {object} [opts]
-   * @param {Uint8Array|string} [opts.descr]  Description, up to 128 bytes
+   * @param {Uint8Array|string} [opts.descr]  Description, up to 128 bytes (255 on firmware 1.4)
    * @param {string} [opts.mode]  What the key may do, see KEY_MODES: 'ECDH',
    *   'ExDSA', 'ECDH,ExDSA', 'HPKE', or 'ECDH_RAW' / 'ECDH_RAW,ExDSA' (as
    *   'ECDH', and ecdh() may return this key's raw secret without the device
    *   policy). Only the types that can do more than one thing take one; a mode
-   *   that does not fit the type throws `bad_mode`.
+   *   that does not fit the type throws `bad_mode`. Firmware 1.4: names in any
+   *   order, plus 'DESCR_RO' for any type - the description can never change.
    * @param {boolean} [opts.returnPubkey=false]  Return the public key with the answer
+   * @param {number} [opts.nbf]  Firmware 1.4: usable from (unix seconds); fixed for good
+   * @param {number} [opts.exp]  Firmware 1.4: usable until; after it only decryption and verification
+   * @param {{approvers: string[]}} [opts.policy]  Firmware 1.4: the key signs only with the approval
+   *   of one of these paired apps (their kid, 1..8), for one message (DEV-489). Only a key that just
+   *   signs. **The list cannot be changed**: when none of these apps stays paired the key never signs
+   *   again - give it two or more. The module adds DESCR_RO.
    * @returns {Promise<KeyEntry>}  The key as stored; `pubkey` only when asked for
+   * @throws {HemError} `fw_unsupported` for DESCR_RO, nbf, exp or policy on firmware 1.3
    */
-  async createKeyPair(token, label, type, { descr = null, mode = null, returnPubkey = false } = {}) {
+  async createKeyPair(token, label, type, { descr = null, mode = null, returnPubkey = false, nbf = null, exp = null, policy = null } = {}) {
     token = await this.#auto(token, 'createKeyPair');   // DEV-535: none passed - the SDK picks it
-    checkMode(type, mode);
+    const m = checkMode(type, mode);
     const body = { type, label };
     if (descr !== null) body.descr = toB64(asBytes(descr));
-    if (mode) body.mode = mode;
+    if (m.mode) body.mode = m.mode;
     if (returnPubkey) body.return_pubkey = true;
+    const limits = applyKeyLimits('createKeyPair', body, { nbf, exp, policy }, { allowPolicy: true, type, mode: m.mode });
+    if (m.v14 || limits) await this.#needs('1.4.0', 'A read-only description, a validity period or a policy');
     return keyEntry(await this.#req('POST', `${this.#baseUrl}/api/keymgmt/create`, body, token));
   }
 
@@ -2591,15 +2679,19 @@ export class HEM {
    *   ML-KEM 800 / 1184 / 1568, ML-DSA 1312 / 1952 / 2592
    * @param {object} [opts]
    * @param {Uint8Array|string} [opts.descr]
-   * @param {string} [opts.mode]  SECP*: 'ECDH', 'ExDSA' or both; ED25519: 'ECDH'
+   * @param {string} [opts.mode]  SECP*: 'ECDH', 'ExDSA' or both; ED25519: 'ECDH'; firmware 1.4 also 'DESCR_RO'
+   * @param {number} [opts.nbf]  Firmware 1.4: usable from (unix seconds)
+   * @param {number} [opts.exp]  Firmware 1.4: usable until (verification still works after it)
    * @returns {Promise<{kid: string}>}
    */
-  async importPublicKey(token, label, type, pubkey, { descr = null, mode = null } = {}) {
+  async importPublicKey(token, label, type, pubkey, { descr = null, mode = null, nbf = null, exp = null, policy = null } = {}) {
     token = await this.#auto(token, 'importPublicKey');   // DEV-535: none passed - the SDK picks it
-    checkMode(type, mode, { importing: true });
+    const m = checkMode(type, mode, { importing: true });
     const body = { type, label, pubkey: toB64(pubkey) };
     if (descr !== null) body.descr = toB64(asBytes(descr));
-    if (mode) body.mode = mode;
+    if (m.mode) body.mode = m.mode;
+    const limits = applyKeyLimits('importPublicKey', body, { nbf, exp, policy });   // a policy: invalid_arg, never dropped
+    if (m.v14 || limits) await this.#needs('1.4.0', 'A read-only description or a validity period');
     return this.#req('POST', `${this.#baseUrl}/api/keymgmt/import`, body, token);
   }
 
@@ -2624,13 +2716,16 @@ export class HEM {
    * @param {Uint8Array} [opts.pubkey]  Raw peer public key; not with extKid
    * @param {Uint8Array|string} [opts.hkdfSalt]  1..128 bytes
    * @param {Uint8Array|string} [opts.descr]
-   * @param {string} [opts.mode]  As createKeyPair
+   * @param {string} [opts.mode]  As createKeyPair. Firmware 1.4: a target with ECDH_RAW is
+   *   another key (info `...:raw`, DEV-537) than the same inputs without it gave on 1.3
    * @param {boolean} [opts.returnPubkey=false]
+   * @param {number} [opts.nbf]  Firmware 1.4: as createKeyPair (no policy here)
+   * @param {number} [opts.exp]  Firmware 1.4: as createKeyPair
    * @returns {Promise<KeyEntry>}
    */
-  async deriveKey(token, label, type, kid, { extKid = null, pubkey = null, hkdfSalt = null, descr = null, mode = null, returnPubkey = false } = {}) {
+  async deriveKey(token, label, type, kid, { extKid = null, pubkey = null, hkdfSalt = null, descr = null, mode = null, returnPubkey = false, nbf = null, exp = null, policy = null } = {}) {
     token = await this.#auto(token, 'deriveKey');   // DEV-535: none passed - the SDK picks it
-    checkMode(type, mode);
+    const m = checkMode(type, mode);
     const body = { type, label, kid };
     applyPeerKey(body, { extKid, pubkey }, 'deriveKey');
     if (hkdfSalt !== null) {
@@ -2641,8 +2736,10 @@ export class HEM {
       body.hkdf_salt = toB64(salt);
     }
     if (descr !== null) body.descr = toB64(asBytes(descr));
-    if (mode) body.mode = mode;
+    if (m.mode) body.mode = m.mode;
     if (returnPubkey) body.return_pubkey = true;
+    const limits = applyKeyLimits('deriveKey', body, { nbf, exp, policy });   // a policy: invalid_arg, never dropped
+    if (m.v14 || limits) await this.#needs('1.4.0', 'A read-only description or a validity period');
     return keyEntry(await this.#req('POST', `${this.#baseUrl}/api/keymgmt/derive`, body, token));
   }
 
@@ -2654,26 +2751,73 @@ export class HEM {
    * certificate, EPA attestation key) are read-only: 409. A paired phone's
    * record takes a new label, but its description cannot change: 409.
    *
+   * Firmware 1.4: `enabled` false disables the key and true enables it again
+   * (DEV-489) - a disabled key stays, and every use of it is refused (403);
+   * list, get, rename and delete still work. A key made with DESCR_RO (or a
+   * policy) keeps its description: a new one is 409. System records cannot be
+   * disabled: 409.
+   *
+   * Two forms: `updateKey(token, kid, { label, descr, enabled })`, and the
+   * older `updateKey(token, kid, label, descr)`, which works as before.
+   *
    * Required scope: 'keymgmt:upd'
    *
    * @param {string} token
    * @param {string} kid
-   * @param {string|null} label  The new label, or null to keep the stored one
-   * @param {Uint8Array|string|null} [descr]  Not given: kept; null, '' or empty bytes: removed; otherwise the new description
+   * @param {{label?: string|null, descr?: Uint8Array|string|null, enabled?: boolean}|string|null} changes
+   *   label: the new label (null or absent keeps it); descr: absent keeps it, null / '' / empty bytes
+   *   remove it, otherwise the new description; enabled: firmware 1.4. Older form: the label itself.
+   * @param {Uint8Array|string|null} [descr]  Older form only: the description, as above
    * @returns {Promise<void>}
+   * @throws {HemError} `fw_unsupported` for `enabled` on firmware 1.3
    */
-  async updateKey(token, kid, label, descr = undefined) {
+  async updateKey(token, kid, changes, descr = undefined) {
     token = await this.#auto(token, 'updateKey');   // DEV-535: none passed - the SDK picks it
+    const options = changes !== null && typeof changes === 'object' && !(changes instanceof Uint8Array);
+    if (options && descr !== undefined) {
+      throw new HemError('updateKey: with an options object the description goes in it, { descr }', { code: 'invalid_arg' });
+    }
+    const { label = null, enabled = undefined } = options ? changes : { label: changes };
+    const newDescr = options ? ('descr' in changes ? changes.descr : undefined) : descr;
     const body = { kid };
     if (label !== null && label !== undefined) body.label = label;
-    if (descr !== undefined) {
-      const bytes = descr === null ? null : asBytes(descr);
+    if (newDescr !== undefined) {
+      const bytes = newDescr === null ? null : asBytes(newDescr);
       body.descr = bytes?.length ? toB64(bytes) : '';      // '' removes it on the device
     }
-    if (!('label' in body) && !('descr' in body)) {
-      throw new HemError('updateKey: nothing to change - give a label, a description, or both', { code: 'invalid_arg' });
+    if (enabled !== undefined) {
+      if (typeof enabled !== 'boolean') throw new HemError('updateKey: enabled is true or false', { code: 'invalid_arg' });
+      body.enabled = enabled;
     }
+    if (!('label' in body) && !('descr' in body) && !('enabled' in body)) {
+      throw new HemError('updateKey: nothing to change - give a label, a description, enabled, or more of them', { code: 'invalid_arg' });
+    }
+    if ('enabled' in body) await this.#needs('1.4.0', 'Disabling or enabling a key');
     await this.#req('POST', `${this.#baseUrl}/api/keymgmt/update`, body, token);
+  }
+
+  /**
+   * Why the module refuses to use a key (FW 1.4): a 403 no longer means only a
+   * wrong scope, and the answer does not say which (the audit log does,
+   * KEY_POLICY). Read from the key itself: disabled, before `nbf`, after `exp`
+   * (by this computer's clock; the module goes by its own), or a policy that
+   * wants a phone's approval. null when none of them applies - then it is the
+   * scope, or, for a key with a policy, a token without that approval.
+   *
+   * Required scope: as getKeyPublicInfo ('keymgmt:get', 'keymgmt:gen' or 'keymgmt:use:<kid>')
+   *
+   * @param {string|null|undefined} token
+   * @param {string} kid
+   * @returns {Promise<{reason: 'disabled'|'not_yet_valid'|'expired'|'approval'|null, key: KeyEntry}>}
+   */
+  async whyRefused(token, kid) {
+    const key = await this.getKeyPublicInfo(token, kid);
+    const now = Math.floor(Date.now() / 1000);
+    const reason = !key.enabled ? 'disabled'
+      : key.nbf !== null && now < key.nbf ? 'not_yet_valid'
+      : key.exp !== null && now >= key.exp ? 'expired'
+      : key.policy ? 'approval' : null;
+    return { reason, key };
   }
 
   /**

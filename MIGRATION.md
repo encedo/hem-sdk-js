@@ -1,5 +1,25 @@
 # Upgrading the SDK
 
+## Firmware 1.4, part 2: keys (2026-12-25)
+
+Nothing breaks: a call that worked before works the same way.
+
+- Every key entry has `enabled` (true on 1.3), `nbf`, `exp` and `policy`
+  (null when not set); `flags` may hold `DESCR_RO`, `APPROVAL`, `POL`.
+- `createKeyPair` takes `nbf`, `exp` and `policy: { approvers: [kid, ...] }`
+  (DEV-489; only a key that just signs; the list cannot change). `deriveKey` and
+  `importPublicKey` take `nbf` / `exp`; a `policy` there throws `invalid_arg`
+  instead of being dropped. `mode` is a list of names in any order and takes
+  `DESCR_RO` (DEV-548 / 550); `APPROVAL`, `POL`, `TYPED` throw `bad_mode`. On
+  firmware 1.3 all of these throw `fw_unsupported`.
+- `updateKey(token, kid, { label, descr, enabled })` - the older
+  `updateKey(token, kid, label, descr)` works as before.
+- `whyRefused(token, kid)` (new): `disabled`, `not_yet_valid`, `expired`,
+  `approval` or null, read from the key, for a 403.
+- `initialize`: `csr_key: 'p-384'` and the policies `usbmode_disabled` /
+  `fw_upgrade_disabled` throw `fw_unsupported` on 1.3, which would ignore them.
+- What to do: nothing.
+
 ## Firmware 1.4, part 1: version, token ctx, token cache, firmware install (2026-12-25)
 
 Nothing breaks on firmware 1.3: a call that worked before works the same way.

@@ -426,6 +426,36 @@ const delToken = await hem.authorizePassword('my-password', 'keymgmt:del');
 await hem.deleteKey(delToken, kid);
 ```
 
+### Keys with limits (firmware 1.4)
+
+Set when the key is made and kept for good; on firmware 1.3 each of them throws
+`fw_unsupported` before the request, because 1.3 would ignore it.
+
+```js
+const gen = await hem.authorizePassword('my-password', 'keymgmt:gen');
+
+// Signs only with an approval on one of these phones, one document at a time (DEV-489).
+// The list cannot change: when none of them stays paired the key never signs again.
+// A paired phone is a key whose description starts with the bytes 'EXTAID' (then its pid).
+const isPhone = (k) => k.description && new TextDecoder().decode(k.description.subarray(0, 6)) === 'EXTAID';
+const phones = (await hem.listKeys(gen)).list.filter(isPhone);
+const contracts = await hem.createKeyPair(gen, 'Contracts', 'ED25519', {
+  policy: { approvers: phones.map((k) => k.kid) },   // two or more
+  nbf: Date.parse('2027-01-01') / 1000,              // usable from
+  exp: Date.parse('2027-12-31') / 1000,              // until; afterwards only verification
+});
+contracts.flags;   // [..., 'DESCR_RO', 'APPROVAL', 'POL', ...]
+
+// A description nobody can change later, for any type
+await hem.createKeyPair(gen, 'Audit', 'ED25519', { mode: 'DESCR_RO', descr: 'Signed releases, 2027' });
+
+// Disable after an incident, enable again; a 403 says why with whyRefused
+const upd = await hem.authorizePassword('my-password', 'keymgmt:upd');
+await hem.updateKey(upd, kid, { enabled: false });
+const { reason } = await hem.whyRefused(undefined, kid);   // 'disabled' | 'not_yet_valid' | 'expired' | 'approval' | null
+await hem.updateKey(upd, kid, { enabled: true });
+```
+
 ---
 
 ## 4. Cryptography

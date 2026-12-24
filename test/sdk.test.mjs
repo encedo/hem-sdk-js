@@ -156,10 +156,13 @@ async function handle(req, res) {
   if (path === '/dev/api/system/upgrade/install_fw' && state.fwChallenge) return json(res, 404);   // FW 1.4: GET is gone
   if (path === '/dev/api/system/upgrade/install_fw') return json(res, 200, { installing: true });
   if (path === '/dev/api/keymgmt/create' || path === '/dev/api/keymgmt/derive') {
-    return json(res, 200, { kid: 'NEW1', type: 'ATT,PKEY,ExDSA,' + body.type, label: body.label, created: 1738454400, updated: 1738454400, ...(body.return_pubkey ? { pubkey: b64([1, 2, 3]) } : {}) });
+    const flags = ['ATT', 'PKEY', 'ExDSA', ...(body.policy ? ['DESCR_RO', 'APPROVAL', 'POL'] : String(body.mode ?? '').includes('DESCR_RO') ? ['DESCR_RO'] : [])];
+    return json(res, 200, { kid: 'NEW1', type: [...flags, body.type].join(','), label: body.label, created: 1738454400, updated: 1738454400, enabled: true,
+      ...(body.nbf ? { nbf: body.nbf } : {}), ...(body.exp ? { exp: body.exp } : {}), ...(body.policy ? { policy: body.policy } : {}),
+      ...(body.return_pubkey ? { pubkey: b64([1, 2, 3]) } : {}) });
   }
   if (path === '/dev/api/keymgmt/import') return json(res, 200, { kid: 'IMP1' });
-  if (path.startsWith('/dev/api/keymgmt/get/')) return json(res, 200, { type: 'ATT,PKEY,ExDSA,ED25519', label: 'git-signing', pubkey: b64([9, 9]), created: 1738454400, updated: 1738454400 });
+  if (path.startsWith('/dev/api/keymgmt/get/')) return json(res, 200, { type: 'ATT,PKEY,ExDSA,ED25519', label: 'git-signing', pubkey: b64([9, 9]), created: 1738454400, updated: 1738454400, ...(state.keyExtra ?? {}) });
   if (path.startsWith('/dev/api/keymgmt/list/')) {
     // /list/<offset>/<limit>[/pubkey]; a CRC-broken record takes a slot but is not listed
     const [offset, limit] = path.split('/').slice(5, 7).map(Number);
@@ -2234,4 +2237,118 @@ test('firmware install on FW 1.3: check_fw 200 without a body is true, and insta
   assert.deepEqual(await hem.installCheckedFirmware(token, check), { installing: true });
   assert.equal(state.log.filter((e) => e.path === '/dev/api/system/upgrade/install_fw').at(-1).method, 'GET');
   assert.equal(state.log.filter((e) => e.path === '/brk/firmware/validate').length, asked, 'no broker');
+});
+
+// ---- firmware 1.4: keys -------------------------------------------------------------
+
+test('key mode on FW 1.4: a list of names in any order, DESCR_RO for every type; APPROVAL / POL / TYPED refused; 1.3 refuses DESCR_RO before the request', async () => {
+  const sent = () => state.log.filter((e) => e.path === '/dev/api/keymgmt/create').at(-1).body;
+  const badMode = (e) => e instanceof HemError && e.code === 'bad_mode';
+  const hem13 = mk();
+  const t13 = await hem13.authorizePassword('correct horse', 'keymgmt:gen');
+  await hem13.createKeyPair(t13, 'k', 'SECP256R1', { mode: 'ExDSA,ECDH' });
+  assert.equal(sent().mode, 'ECDH,ExDSA', 'written the way the table has it');
+  await assert.rejects(hem13.createKeyPair(t13, 'k', 'AES256', { mode: 'DESCR_RO' }), (e) => e.code === 'fw_unsupported');
+  for (const mode of ['APPROVAL', 'ExDSA,POL', 'TYPED', 'ECDH,ECDH', 'ECDH,', 'ExDSA,HPKE']) {
+    await assert.rejects(hem13.createKeyPair(t13, 'k', 'SECP256R1', { mode }), badMode, mode);
+  }
+  await onFw14(async () => {
+    const hem = mk();
+    const token = await hem.authorizePassword('correct horse', 'keymgmt:gen');
+    const key = await hem.createKeyPair(token, 'k', 'SECP256R1', { mode: 'DESCR_RO,ExDSA' });
+    assert.equal(sent().mode, 'ExDSA,DESCR_RO');
+    assert.ok(key.flags.includes('DESCR_RO'));
+    await hem.createKeyPair(token, 'k', 'AES256', { mode: 'DESCR_RO' });
+    assert.equal(sent().mode, 'DESCR_RO', 'a type that takes no mode takes DESCR_RO alone');
+  });
+});
+
+test('createKeyPair on FW 1.4: nbf / exp and a policy with approvers, only for a key that just signs; never dropped by import or derive', async () => {
+  const A = 'e5f323c96941a06e618cba0dbce2a7e5', B = '80ecd264ae9f65d77f444a25e6bff67c';
+  const sent = () => state.log.filter((e) => e.path === '/dev/api/keymgmt/create').at(-1).body;
+  const bad = (e) => e instanceof HemError && e.code === 'invalid_arg';
+  await onFw14(async () => {
+    const hem = mk();
+    const token = await hem.authorizePassword('correct horse', ['keymgmt:gen', 'keymgmt:imp']);
+    const key = await hem.createKeyPair(token, 'Contracts', 'ED25519', { nbf: 1798761600, exp: 1830297600, policy: { approvers: [A, B] } });
+    assert.deepEqual({ nbf: sent().nbf, exp: sent().exp, policy: sent().policy }, { nbf: 1798761600, exp: 1830297600, policy: { approvers: [A, B] } });
+    assert.deepEqual(key.policy, { approvers: [A, B] });
+    assert.equal(key.enabled, true);
+    assert.deepEqual([key.nbf, key.exp], [1798761600, 1830297600]);
+    assert.ok(['APPROVAL', 'POL', 'DESCR_RO'].every((f) => key.flags.includes(f)));
+    for (const [type, mode] of [['SECP256R1', 'ExDSA'], ['ED448', null], ['MLDSA65', null], ['ED25519', 'ExDSA']]) {
+      await hem.createKeyPair(token, 'sig', type, { mode, policy: { approvers: [A] } });
+    }
+    for (const [type, mode, why] of [['CURVE25519', null, 'agrees keys'], ['ED25519', 'ECDH,ExDSA', 'Ed25519 with ECDH'], ['SECP256R1', 'ECDH,ExDSA', 'both'], ['AES256', null, 'a secret']]) {
+      await assert.rejects(hem.createKeyPair(token, 'x', type, { mode, policy: { approvers: [A] } }), bad, why);
+    }
+    for (const policy of [{ approvers: [] }, { approvers: Array.from({ length: 9 }, (_, i) => String(i).padStart(32, '0')) }, { approvers: [A, A] }, { approvers: ['zz'] }, { approvers: [A], quorum: 2 }]) {
+      await assert.rejects(hem.createKeyPair(token, 'x', 'ED25519', { policy }), bad, JSON.stringify(policy));
+    }
+    for (const [nbf, exp] of [[0, null], [null, 2147483648], [1830297600, 1798761600], [1.5, null]]) {
+      await assert.rejects(hem.createKeyPair(token, 'x', 'ED25519', { nbf, exp }), bad, `${nbf} ${exp}`);
+    }
+    await assert.rejects(hem.importPublicKey(token, 'x', 'ED25519', new Uint8Array(32), { policy: { approvers: [A] } }), bad, 'import: never dropped');
+    await assert.rejects(hem.deriveKey(token, 'x', 'ED25519', A, { extKid: B, policy: { approvers: [A] } }), bad, 'derive: never dropped');
+    await hem.importPublicKey(token, 'x', 'ED25519', new Uint8Array(32), { exp: 1830297600 });
+    assert.equal(state.log.filter((e) => e.path === '/dev/api/keymgmt/import').at(-1).body.exp, 1830297600);
+  });
+  const hem13 = mk();
+  const t13 = await hem13.authorizePassword('correct horse', 'keymgmt:gen');
+  const creates = state.log.filter((e) => e.path === '/dev/api/keymgmt/create').length;
+  await assert.rejects(hem13.createKeyPair(t13, 'x', 'ED25519', { policy: { approvers: [A, B] } }), (e) => e.code === 'fw_unsupported', '1.3 would ignore it');
+  await assert.rejects(hem13.createKeyPair(t13, 'x', 'ED25519', { exp: 1830297600 }), (e) => e.code === 'fw_unsupported');
+  assert.equal(state.log.filter((e) => e.path === '/dev/api/keymgmt/create').length, creates, 'nothing sent');
+});
+
+test('updateKey: the options form with enabled (FW 1.4), and the older form works as before', async () => {
+  const kid = '00112233445566778899aabbccddeeff';
+  const sent = () => state.log.filter((e) => e.path === '/dev/api/keymgmt/update').at(-1).body;
+  const hem13 = mk();
+  const t13 = await hem13.authorizePassword('correct horse', 'keymgmt:upd');
+  await hem13.updateKey(t13, kid, 'renamed', 'new descr');
+  assert.deepEqual(sent(), { kid, label: 'renamed', descr: b64(strBytes('new descr')) }, 'the older form');
+  await hem13.updateKey(t13, kid, { descr: null });
+  assert.deepEqual(sent(), { kid, descr: '' });
+  await assert.rejects(hem13.updateKey(t13, kid, { enabled: false }), (e) => e.code === 'fw_unsupported');
+  await assert.rejects(hem13.updateKey(t13, kid, { label: 'x' }, 'y'), (e) => e.code === 'invalid_arg', 'not both forms at once');
+  await assert.rejects(hem13.updateKey(t13, kid, {}), (e) => e.code === 'invalid_arg');
+  await onFw14(async () => {
+    const hem = mk();
+    const token = await hem.authorizePassword('correct horse', 'keymgmt:upd');
+    await hem.updateKey(token, kid, { enabled: false });
+    assert.deepEqual(sent(), { kid, enabled: false });
+    await hem.updateKey(token, kid, { label: 'back', enabled: true });
+    assert.deepEqual(sent(), { kid, label: 'back', enabled: true });
+    await assert.rejects(hem.updateKey(token, kid, { enabled: 'no' }), (e) => e.code === 'invalid_arg');
+  });
+});
+
+test('whyRefused (FW 1.4): disabled, before nbf, after exp, or a policy - read from the key', async () => {
+  const kid = '00112233445566778899aabbccddeeff';
+  const now = Math.floor(Date.now() / 1000);
+  const hem = mk();
+  const token = await hem.authorizePassword('correct horse', 'keymgmt:get');
+  try {
+    for (const [extra, reason] of [
+      [{ enabled: false, nbf: now + 99 }, 'disabled'], [{ nbf: now + 99 }, 'not_yet_valid'], [{ exp: now - 1 }, 'expired'],
+      [{ policy: { approvers: ['e5f323c96941a06e618cba0dbce2a7e5'] } }, 'approval'], [{}, null],
+    ]) {
+      state.keyExtra = extra;
+      const r = await hem.whyRefused(token, kid);
+      assert.equal(r.reason, reason, JSON.stringify(extra));
+      assert.equal(r.key.enabled, extra.enabled !== false);
+    }
+  } finally { state.keyExtra = null; }
+});
+
+test('initialize: csr_key p-384 and the policies that close the upgrade paths need FW 1.4 (1.3 would ignore them)', async () => {
+  const hem = mk();
+  for (const cfg of [{ csr_key: 'p-384' }, { policy: ['fw_upgrade_disabled'] }, { policy: ['usbmode_disabled'] }]) {
+    await assert.rejects(hem.initialize({ mnemonic: await generateMnemonic() }, 'user-password', cfg), (e) => e.code === 'fw_unsupported', JSON.stringify(cfg));
+  }
+  await onFw14(async () => {
+    await mk().initialize({ mnemonic: await generateMnemonic() }, 'user-password', { csr_key: 'p-384', policy: ['fw_upgrade_disabled'] });
+    assert.equal(state.initCfg.csr_key, 'p-384');
+  });
 });

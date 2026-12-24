@@ -141,9 +141,10 @@ export interface HemKey {
   label: string;
   /** The key type alone: 'SECP256R1', 'AES256', 'GENERIC_DER', ... */
   type: string;
-  /** Device flags: 'ATT' (made inside the HEM), 'PKEY' (private half stored), 'ECDH', 'ECDH_RAW', 'ExDSA', 'CERT', 'PQC', 'HPKE'. */
+  /** Device flags: 'ATT' (made inside the HEM), 'PKEY' (private half stored), 'ECDH', 'ECDH_RAW', 'ExDSA', 'CERT', 'PQC', 'HPKE';
+   *  FW 1.4 'DESCR_RO' (read-only description), 'APPROVAL' and 'POL' (a key with approvers). */
   flags: string[];
-  /** The description field (up to 128 bytes), or null when it is empty. */
+  /** The description field (up to 128 bytes, 255 on FW 1.4), or null when it is empty. */
   description: Uint8Array | null;
   /** Unix seconds, when the device reports them. */
   created: number | null;
@@ -152,6 +153,22 @@ export interface HemKey {
   pubkey: Uint8Array | null;
   /** Certificate records, getKeyPublicInfo() only. */
   der: Uint8Array | null;
+  /** FW 1.4: false for a disabled key; true on 1.3. */
+  enabled: boolean;
+  /** FW 1.4: usable from (unix seconds), when set. */
+  nbf: number | null;
+  /** FW 1.4: usable until; after it only decryption and verification. */
+  exp: number | null;
+  /** FW 1.4: signs only with the approval of one of these paired apps. */
+  policy: { approvers: string[] } | null;
+}
+
+/** FW 1.4: fields a key gets when it is made and keeps for good (DEV-489). */
+export interface HemKeyLimits {
+  /** Usable from, unix seconds (1..2147483647). */
+  nbf?: number | null;
+  /** Usable until, after nbf. */
+  exp?: number | null;
 }
 
 /**
@@ -175,7 +192,8 @@ export interface HemKeyPage {
  * return this key's raw secret without the `raw_ecdh_enabled` policy); checked against the key type
  * before the request (`bad_mode`). Import takes neither 'HPKE' nor 'ECDH_RAW'.
  */
-export type HemKeyMode = 'ECDH' | 'ExDSA' | 'ECDH,ExDSA' | 'HPKE' | 'ECDH_RAW' | 'ECDH_RAW,ExDSA';
+/** What a key may do; FW 1.4: names in any order and 'DESCR_RO' added to any of them (or alone). */
+export type HemKeyMode = 'ECDH' | 'ExDSA' | 'ECDH,ExDSA' | 'HPKE' | 'ECDH_RAW' | 'ECDH_RAW,ExDSA' | 'DESCR_RO' | (string & {});
 
 /**
  * Peer-key selector shared by the /api/crypto/* endpoints. Setting either one
@@ -402,16 +420,22 @@ export declare class HEM {
   }): AsyncGenerator<HemKey, void, undefined>;
   /** Metadata and public part of one key; never private material. Scope: keymgmt:get, keymgmt:gen or keymgmt:use:<kid>. */
   getKeyPublicInfo(token: string | null | undefined, kid: string): Promise<HemKey>;
-  /** Generate a key inside the HEM. Scope: keymgmt:gen. Label 1..64 ASCII, descr up to 128 bytes. */
-  createKeyPair(token: string | null | undefined, label: string, type: string, opts?: { descr?: Uint8Array | string | null; mode?: HemKeyMode | null; returnPubkey?: boolean }): Promise<HemKey>;
+  /** Generate a key inside the HEM. Scope: keymgmt:gen. Label 1..64 ASCII, descr up to 128 bytes (255 on FW 1.4).
+   *  FW 1.4: nbf / exp, and `policy` - signs only with an approval on one of these phones; only a key that just signs;
+   *  the list cannot change, give two or more. On 1.3 these and DESCR_RO throw `fw_unsupported`. */
+  createKeyPair(token: string | null | undefined, label: string, type: string, opts?: HemKeyLimits & { descr?: Uint8Array | string | null; mode?: HemKeyMode | null; returnPubkey?: boolean; policy?: { approvers: string[] } | null }): Promise<HemKey>;
   /** Store a public key (exact size for the type). Scope: keymgmt:imp. */
-  importPublicKey(token: string | null | undefined, label: string, type: string, pubkey: Uint8Array, opts?: { descr?: Uint8Array | string | null; mode?: HemKeyMode | null }): Promise<{ kid: string }>;
+  importPublicKey(token: string | null | undefined, label: string, type: string, pubkey: Uint8Array, opts?: HemKeyLimits & { descr?: Uint8Array | string | null; mode?: HemKeyMode | null }): Promise<{ kid: string }>;
   /** Derive from ECDH with a peer (extKid / pubkey) or, with no peer, from an HMAC parent `kid`. Scope: keymgmt:derive or keymgmt:gen. */
-  deriveKey(token: string | null | undefined, label: string, type: string, kid: string, opts?: HemPeerKeyOpts & {
+  deriveKey(token: string | null | undefined, label: string, type: string, kid: string, opts?: HemPeerKeyOpts & HemKeyLimits & {
     hkdfSalt?: Uint8Array | string | null; descr?: Uint8Array | string | null; mode?: HemKeyMode | null; returnPubkey?: boolean;
   }): Promise<HemKey>;
-  /** Change the label, the description or both (firmware with DEV-519): label null = kept; descr not given = kept, null / '' = removed. Scope: keymgmt:upd. */
+  /** Change the label, the description, and on FW 1.4 enabled: label null = kept; descr not given = kept, null / '' = removed.
+   *  The older form (label, descr) works as before. Scope: keymgmt:upd. */
+  updateKey(token: string | null | undefined, kid: string, changes: { label?: string | null; descr?: Uint8Array | string | null; enabled?: boolean }): Promise<void>;
   updateKey(token: string | null | undefined, kid: string, label: string | null, descr?: Uint8Array | string | null): Promise<void>;
+  /** FW 1.4: why the module refuses to use a key, read from the key (scope as getKeyPublicInfo). null: the scope, or a token without the approval. */
+  whyRefused(token: string | null | undefined, kid: string): Promise<{ reason: 'disabled' | 'not_yet_valid' | 'expired' | 'approval' | null; key: HemKey }>;
   /**
    * ECDSA (raw r ‖ s) or EdDSA signature. `data` is bytes or UTF-8 text; for alg 'ECDSA' the digest.
    * `ctx` (1..255 B) for Ed25519ctx / Ed25519ph / Ed448; `det` for RFC 6979 ECDSA.
