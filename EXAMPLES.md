@@ -165,6 +165,19 @@ try {
 }
 ```
 
+On firmware 1.4 the request can carry a ctx object that the module holds the
+token to: `require` and `ttl` become its `uv` and `t`, `u` limits the uses.
+An Authenticator that knows only the text ctx may not show it.
+
+```js
+const token = await hem.authorizeRemote(`keymgmt:use:${kid}`, {
+  ctx: { l: 'Invoice 7', u: 1, h: await messageHash(invoiceBytes) },   // one signature of this document
+  require: { uv: 'bio' },
+  onUsesLimit: () => confirm('64 limited tokens are live. End the oldest?'),   // the 409 of FW 1.4
+});
+const sig = await hem.exdsaSign(token, kid, invoiceBytes);   // the token is not cached: it is good once
+```
+
 Offer the phone only when one is paired — no token needed to ask:
 
 ```js
@@ -649,8 +662,12 @@ await hem.uploadFirmware(token, fwBytes, {
   onProgress: (loaded, total) => bar.value = loaded / total,   // browser only
   // signal: ac.signal,
 });
-await hem.waitFirmwareCheck(token);           // the device verifies in the background; polls until true (passed) or throws 406
-await hem.installFirmware(token);             // device reboots afterwards
+const check = await hem.waitFirmwareCheck(token);   // the device verifies in the background; polls until it passed or throws 406
+// Firmware 1.3: check is true. Firmware 1.4 (DEV-530): the challenge the broker has to approve -
+// installCheckedFirmware sends it to Broker.firmwareValidate and the answer to POST install_fw,
+// within 60 s of the check. Do not call checkFirmware again in between: it makes a new challenge.
+await hem.installCheckedFirmware(token, check);     // device reboots afterwards
+// It throws fw_device / fw_not_allowed / fw_unknown when the broker refuses, broker_error when it is unreachable.
 
 // UI bundle (sent as webroot.tar) — same pattern
 await hem.uploadUi(token, uiBytes);

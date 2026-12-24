@@ -83,10 +83,18 @@ here**, never in a downstream copy.
   the optional `keyCacheTtl` deadline; never the X25519 private key).
   `clearCache()` / `clearKeys()` drop them. DEV-535: `REQUIRED_SCOPES` (method
   -> accepted scopes, the first is asked for) and `#auto` let a method run
-  without a token; `#bootCheck` drops tokens and the
-  remembered key of a previous device boot: `#seeSpk` (a new `spk` in a login
-  challenge, `#bootSpk`; no uptime heuristics - owner, 2026-11-25); `#req` renews a picked token once on 401
-  (`#picked`, `#renewed`). `authorizeMaster` and
+  without a token. A token leaves the cache at its exp or when the device
+  refuses it (401), that one alone, never the whole cache (owner,
+  2026-12-25); `#req` drops it and renews a picked one once (`#picked`,
+  `#renewed`). A new `spk` in a login challenge (`#seeSpk`) drops only the
+  remembered K_s, bound to one spk: firmware 1.4 rotates spk every 12 h and
+  its tokens live on (DEV-533). No uptime heuristics (owner, 2026-11-25).
+  A token with ctx.u or ctx.h is never cached (FW 1.4).
+- Firmware 1.4: `firmware()` reads the version once (`getVersion()`
+  refreshes it, an install clears it); `#needs('1.4.0', what)` throws
+  `fw_unsupported` before a request carrying an option 1.3 would ignore
+  (owner, 2026-12-25: never a silent fallback). `tokenCtx()` checks a ctx,
+  text or object, whole. `authorizeMaster` and
   `setUserPassword` never read or write `#sessionKey`.
 - Password / master login, `initialize` and `setUserPassword` against an
   `http://` base URL throw `plain_http_login` unless

@@ -103,6 +103,19 @@ export async function pairingCode(reply) {
   return String(n % 1_000_000).padStart(6, '0');
 }
 
+/**
+ * `ctx.h` of a token for one message (FW 1.4, DEV-559): the base64 SHA-256 of
+ * the bytes that go into `msg` of exdsaSign / mldsaSign - pass the same `data`.
+ * When `msg` is itself a digest (alg ECDSA, HashML-DSA) or an external mu, that
+ * digest is what is hashed here. A string is UTF-8, as everywhere in the SDK.
+ *
+ * @param {Uint8Array|string} data
+ * @returns {Promise<string>}
+ */
+export async function messageHash(data) {
+  return toB64(await sha256(typeof data === 'string' ? strToBytes(data) : data));
+}
+
 export function jwtParse(jwt) {
   try {
     const parts = jwt.split('.');
@@ -818,6 +831,32 @@ export class Broker {
   // -- *.ence.do domains and TLS -----------------------------------------------
 
   /** Prefixes the broker offers for `<prefix>.ence.do` hostnames: { prefix: [...] }. */
+  /**
+   * FW 1.4 (DEV-530): the broker's approval of a firmware install. `challenge`
+   * is what check_fw answered (HEM.checkFirmware), sent unchanged; the answer
+   * `{ iss, response }` goes to HEM.installFirmware(token, { approval }). One
+   * answer, 60 s from the check.
+   *
+   * @param {object} challenge  `{ fws, newfws, epk, nonce, mac, genuine?, sig? }`
+   * @returns {Promise<{iss: string, response: string}>}
+   * @throws {HemError} `fw_device` (400 `{e: 'device'}`: genuine / sig missing or
+   *   wrong, or the broker does not know the device), `fw_not_allowed` (403: the
+   *   release is not allowed for this device), `fw_unknown` (404: an unknown
+   *   release - or a broker without this endpoint)
+   */
+  async firmwareValidate(challenge) {
+    try {
+      return await this.#req('POST', '/firmware/validate', challenge);
+    } catch (e) {
+      if (!(e instanceof HemError)) throw e;
+      const said = e.status === 400 && e.data?.e === 'device' ? ['fw_device', 'The broker does not recognise this module']
+        : e.status === 403 ? ['fw_not_allowed', 'This release is not allowed for this module']
+        : e.status === 404 ? ['fw_unknown', 'The broker does not know this release'] : null;
+      if (!said) throw e;
+      throw new HemError(said[1], { code: said[0], status: e.status, data: e.data });
+    }
+  }
+
   domainPredefs() {
     return this.#req('GET', '/domain/predefs');
   }
@@ -1065,6 +1104,7 @@ const LIMITS = Object.freeze({
   aad: 256,                       // cipher/encrypt, cipher/decrypt, hpke/seal, hpke/open: aad 1..256 B
   sigCtx: 255,                    // exdsa/sign, exdsa/verify, pqc/mldsa/sign, pqc/mldsa/verify: ctx 1..255 B
   tokenCtx: 64,                   // auth/token (auth claim), auth/ext/request: ctx 1..64 B of UTF-8 (the firmware counts strlen)
+  tokenCtx14: 255,                // FW 1.4 (DEV-554): ctx 1..255 B, a text or the object as JSON without spaces
   remoteNote: 128,                // auth/ext/request: note 1..128 B of UTF-8
   certDer: 2048,                  // POST /api/system/config (bootstrap): att.crt, at most 2048 B decoded
 });
@@ -1276,16 +1316,86 @@ function checkLen(op, name, bytes, max, min = 1) {
   return bytes;
 }
 
+const CTX_KEYS = ['h', 'l', 't', 'u', 'uv'];
+
 /**
- * The `ctx` of a token request, 1..64 bytes of UTF-8 (the firmware counts bytes, not characters). The device copies it into
- * the token, and a longer one it drops without a word - while the SDK would
- * cache the token under the value the caller passed.
+ * The `ctx` of a token request (auth/token, auth/ext/request), checked whole
+ * before any request: the device answers a wrong one with a bare 400 (FW 1.4)
+ * or drops it without a word (1.3) - while the SDK would cache the token under
+ * the value the caller passed.
+ *
+ * - Text: 1..64 bytes of UTF-8 on firmware 1.3, 1..255 on 1.4 (DEV-554). The
+ *   firmware counts bytes, not characters: 'ż' is 2. A text starting with '{'
+ *   or '!' is reserved (DEV-549).
+ * - Object (FW 1.4, DEV-540 / DEV-559), a limit the device never ignores:
+ *   `h` base64 SHA-256 of the one message the token may sign (messageHash()),
+ *   `l` a label, `u` 1..65535 uses; for the phone login also `t` (60..43200 s,
+ *   the longest lifetime) and `uv` ('bio' | 'pin'). At most 255 bytes as JSON.
+ *
+ * @returns {null | {value: string|object, key: string, v14: boolean, limited: boolean}}
+ *   `value` goes into the request (an object with its keys sorted), `key` is the
+ *   same as one string for the token cache, `v14` says it needs firmware 1.4, and
+ *   `limited` marks a token with `u` or `h` - used up or bound to one message, it
+ *   is never cached.
  */
-function checkTokenCtx(op, ctx) {
-  // The firmware counts bytes (strlen of the decoded UTF-8), not JS characters: 'ż' is 2.
-  if (ctx !== null && ctx !== undefined && !inUtf8Len(ctx, 1, LIMITS.tokenCtx)) {
-    throw new HemError(`${op}: ctx is 1..${LIMITS.tokenCtx} bytes of UTF-8`, { code: 'invalid_arg' });
+function tokenCtx(op, ctx, { remote = false } = {}) {
+  if (ctx === null || ctx === undefined) return null;
+  const bad = (what) => new HemError(`${op}: ${what}`, { code: 'invalid_arg' });
+  if (typeof ctx === 'string') {
+    if (!inUtf8Len(ctx, 1, LIMITS.tokenCtx14)) throw bad(`ctx is 1..${LIMITS.tokenCtx14} bytes of UTF-8 (${LIMITS.tokenCtx} before firmware 1.4)`);
+    if (ctx[0] === '{' || ctx[0] === '!') throw bad(`a text ctx may not start with '{' or '!': the firmware keeps them for itself`);
+    return { value: ctx, key: ctx, v14: !inUtf8Len(ctx, 1, LIMITS.tokenCtx), limited: false };
   }
+  if (typeof ctx !== 'object' || Array.isArray(ctx)) throw bad('ctx is a text or an object');
+  const keys = Object.keys(ctx).sort();
+  if (!keys.length) throw bad('a ctx object has at least one key');
+  const unknown = keys.filter((k) => !CTX_KEYS.includes(k));
+  if (unknown.length) throw bad(`ctx takes ${CTX_KEYS.join(', ')}, not ${unknown.join(', ')}`);
+  const { h, l, t, u, uv } = ctx;
+  if (h !== undefined) {
+    let raw = null;
+    try { raw = typeof h === 'string' ? fromB64(h) : null; } catch { /* not base64 */ }
+    if (!raw || raw.length !== 32 || toB64(raw) !== h) throw bad('ctx.h is the base64 of a SHA-256, 32 bytes: messageHash() makes it');
+  }
+  if (l !== undefined && (typeof l !== 'string' || !l)) throw bad('ctx.l is a label, a text that is not empty');
+  if (u !== undefined && !(Number.isInteger(u) && u >= 1 && u <= 65535)) throw bad('ctx.u is a whole number of uses, 1..65535');
+  if (t !== undefined) {
+    if (!remote) throw bad('ctx.t is for the phone login (authorizeRemote); here the lifetime is expSeconds');
+    if (!(Number.isInteger(t) && t >= 60 && t <= 43_200)) throw bad('ctx.t is a whole number of seconds, 60..43200');
+  }
+  if (uv !== undefined) {
+    if (!remote) throw bad('ctx.uv is for the phone login (authorizeRemote)');
+    if (uv !== 'bio' && uv !== 'pin') throw bad(`ctx.uv is 'bio' or 'pin'`);
+  }
+  const value = Object.fromEntries(keys.map((k) => [k, ctx[k]]));
+  const key = JSON.stringify(value);
+  if (!inUtf8Len(key, 1, LIMITS.tokenCtx14)) throw bad(`ctx as JSON is at most ${LIMITS.tokenCtx14} bytes`);
+  return { value, key, v14: true, limited: u !== undefined || h !== undefined };
+}
+
+/**
+ * FW 1.4: a 409 to a login asking for a token with ctx.u can mean that 64 such
+ * tokens are live (it also means busy, or not initialised). Said as `uses_limit`,
+ * so a UI can ask the person and log in again with usesForce.
+ */
+function usesLimit(e, form) {
+  if (!(e instanceof HemError) || e.status !== 409 || !form || typeof form.value !== 'object' || form.value.u === undefined) return e;
+  return new HemError('The module holds 64 live tokens with a limit of uses (or is busy): usesForce ends the oldest', { code: 'uses_limit', status: 409, data: e.data });
+}
+
+/** The firmware number out of `fwv` ('Encedo nGINE FW v1.4.0', 'v1.3.1-sim'), or null. */
+function parseFirmware(version) {
+  const text = String(version?.fwv ?? '').trim();
+  const m = /v?(\d+)\.(\d+)\.(\d+)/.exec(text);
+  if (!m) return null;
+  return { text, major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), development: version?.development === true };
+}
+
+/** Whether a parsed firmware is `min` ('1.4.0') or later. */
+function fwAtLeast(fw, min) {
+  if (!fw) return false;
+  const [a, b, c] = min.split('.').map(Number);
+  return fw.major !== a ? fw.major > a : fw.minor !== b ? fw.minor > b : fw.patch >= c;
 }
 
 /** A KID in a path segment: 32 hex characters, or the device answers 400 / 404. */
@@ -1419,7 +1529,6 @@ function scopesFor(name, args) {
 // DEV-535: a token is good for one device boot. Before a cached one is used the
 // boot is checked at most this often: the spk of a login challenge (GET
 // /api/auth/token) - a new one is a new boot.
-const BOOT_CHECK_MS = 10_000;
 
 export class HEM {
   #baseUrl;
@@ -1430,8 +1539,8 @@ export class HEM {
   #authorize = null;       // the caller's way to get a token for a scope: (scope) => Promise<string>
   #picked = new Map();     // token the SDK picked -> the scopes it was for (a 401 asks again)
   #renewed = new Map();    // token refused with 401 -> its replacement, for the same call's next request
-  #seenAt = 0;             // ms: the device last showed its boot - a challenge's spk, or a token it issued
-  #bootSpk = null;         // the spk of the boot the cached tokens belong to (a new one = a reboot)
+  #bootSpk = null;         // the spk of the last login challenge: what the remembered K_s and new tokens are bound to
+  #fw = undefined;         // FW 1.4: the parsed firmware version (firmware()), null = no number in it; undefined = not read yet
   // DEV-532: the remembered password is the session secret of one device boot,
   // not the X25519 key the password derives to:
   // { eid, spk, iss: base64 user_pk, ks: HMAC CryptoKey (non-extractable), until: ms | null }
@@ -1504,7 +1613,6 @@ export class HEM {
   async #auto(token, name, ...args) {
     if (token !== undefined) return token;
     const alternatives = scopesFor(name, args);
-    await this.#bootCheck();
     for (const scope of alternatives) {
       const hit = this.#cacheFind(scope);
       if (hit) { this.#picked.set(hit, alternatives); return hit; }
@@ -1532,39 +1640,45 @@ export class HEM {
   }
 
   /**
-   * Did the device reboot since the cached tokens were issued? Asks for the
-   * login challenge (GET /api/auth/token, no token, nothing kept on the device:
-   * its jti is an HMAC of the time) when the device has shown nothing of its
-   * boot for BOOT_CHECK_MS and there is something to lose: a new `spk` is a
-   * new boot, every token of the old one is worthless (owner, 2026-11-25). A
-   * device that does not answer leaves the cache alone.
-   */
-  async #bootCheck() {
-    if (!this.#tokenCache.length && !this.#sessionKey) return;
-    if (Date.now() - this.#seenAt < BOOT_CHECK_MS) return;
-    try {
-      const challenge = await this.#req('GET', `${this.#baseUrl}/api/auth/token`, null, null, { timeoutMs: 5000 });
-      this.#seeSpk(challenge?.spk);
-    } catch (e) { if (!(e instanceof HemError)) throw e; }
-  }
-
-  /**
-   * The device's `spk`, from a login challenge: the X25519 key it makes at
-   * power-up, so another one than the cached tokens were issued under means it
-   * rebooted - they and the password remembered for the old boot are dropped.
+   * The device's `spk`, from a login challenge. The remembered password is
+   * K_s = X25519(user_sk, spk), bound to one spk, so another spk makes it
+   * worthless: it is dropped, and the next login needs the password again.
+   * Tokens stay: firmware 1.4 makes a new spk every 12 h and a token of the
+   * previous one lives to its own exp (DEV-533). A token leaves the cache at
+   * its exp, or when the device refuses it - that token alone, never the whole
+   * cache (owner, 2026-12-25; until then a new spk dropped every token, DEV-535).
    */
   #seeSpk(spk) {
     if (typeof spk !== 'string' || !spk) return;
-    this.#seenAt = Date.now();
-    if (this.#bootSpk && spk !== this.#bootSpk) {
-      const dropped = this.#tokenCache.length;
-      this.#tokenCache = [];
-      this.#picked.clear();
-      this.#renewed.clear();
-      if (this.#sessionKey && this.#sessionKey.spk !== spk) this.#sessionKey = null;
-      if (dropped && this.#debug) console.log('[HEM] the device rebooted (a new spk): tokens of the previous boot dropped');
-    }
+    if (this.#sessionKey && this.#sessionKey.spk !== spk) this.#sessionKey = null;
     this.#bootSpk = spk;
+  }
+
+  // -- Firmware version (FW 1.4) -------------------------------------------------
+
+  /**
+   * The firmware the module runs, read once from GET /api/system/version and
+   * kept until an install; getVersion() refreshes it. The API has no list of
+   * features, so the number decides: an option of firmware 1.4 (a ctx object, a
+   * key policy, a validity period...) is never sent to 1.3, which would ignore
+   * it without a word and give a token or a key without the limit asked for.
+   *
+   * @param {object} [opts]
+   * @param {boolean} [opts.refresh=false]  Ask the module again
+   * @returns {Promise<{text: string, major: number, minor: number, patch: number, development: boolean}|null>}
+   *   null when `fwv` holds no version number
+   */
+  async firmware({ refresh = false } = {}) {
+    if (this.#fw === undefined || refresh) await this.getVersion();
+    return this.#fw ?? null;
+  }
+
+  /** Throw `fw_unsupported` unless the module runs `min` or later: before the request, never a silent fallback. */
+  async #needs(min, what) {
+    const fw = await this.firmware();
+    if (fwAtLeast(fw, min)) return fw;
+    throw new HemError(`${what} needs firmware ${min} or later; the module runs ${fw?.text || 'a version the SDK cannot read'}`,
+      { code: 'fw_unsupported', data: { needs: min, firmware: fw?.text ?? null } });
   }
 
   // -- Token Cache -------------------------------------------------------------
@@ -1573,21 +1687,28 @@ export class HEM {
   // a call when any value of the array matches, so a cached token answers for
   // every scope it holds: one for ['keymgmt:list', 'keymgmt:get'] also serves
   // a later 'keymgmt:get'. What it holds is read from the token itself - the
-  // phone may approve less than was asked. `ctx` must match too.
-  #cacheStore(scope, jwt, ctx = null) {
+  // phone may approve less than was asked. `ctx` must match too (tokenCtx's
+  // `key`). A token with ctx.u or ctx.h is never cached: it is good for a
+  // number of requests or for one message, and only its caller knows how
+  // many are left (FW 1.4). The newest token comes first. `spk` is the session
+  // key it was issued under: a typed password looks only at tokens of the
+  // current one (a token of a previous boot is dead, of a rotation still good).
+  #cacheStore(scope, jwt, form = null, spk = this.#bootSpk) {
+    if (form?.limited) return;
     const payload = jwtParse(jwt);
     const exp = payload?.exp ?? (Math.floor(Date.now() / 1000) + 300);
     const granted = payload?.scope ?? scope;
-    this.#tokenCache.push({ scope: granted, scopes: scopeList(granted), ctx, token: jwt, exp });
-    this.#seenAt = Date.now();   // a token just issued shows the device's current boot as well as /status does
+    this.#tokenCache.unshift({ scope: granted, scopes: scopeList(granted), ctx: form?.key ?? null, token: jwt, exp, spk });
     this.#cachePurge();
   }
 
-  #cacheFind(scope, ctx = null) {
+  #cacheFind(scope, form = null, spk = null) {
+    if (form?.limited) return null;
     this.#cachePurge();
     const now = Math.floor(Date.now() / 1000);
     const wanted = scopeList(scope);
-    return this.#tokenCache.find(e => e.exp > now && e.ctx === ctx && wanted.every(s => e.scopes.includes(s)))?.token ?? null;
+    const ctx = form?.key ?? null;
+    return this.#tokenCache.find(e => e.exp > now && e.ctx === ctx && (!spk || e.spk === spk) && wanted.every(s => e.scopes.includes(s)))?.token ?? null;
   }
 
   #cachePurge() {
@@ -1620,13 +1741,15 @@ export class HEM {
     try {
       return await httpRequest(method, url, { body, token, debug: this.#debug, tag: 'HEM', ...opts });
     } catch (e) {
-      // DEV-535: a token the SDK picked, refused - the device rebooted, or the
-      // token ran out on the way. Dropped, and the request sent once more with
-      // a new one. A token the caller passed is the caller's to renew.
-      const alternatives = token && this.#picked.get(token);
-      if (!alternatives || !(e instanceof HemError) || e.code !== 'http_401') throw e;
-      this.#picked.delete(token);
+      // A refused token (401) leaves the cache, that one alone (owner,
+      // 2026-12-25): the device rebooted, the token ran out on the way, its
+      // uses are spent. DEV-535: one the SDK picked is replaced and the request
+      // sent once more; one the caller passed is the caller's to renew.
+      if (!token || !(e instanceof HemError) || e.code !== 'http_401') throw e;
       this.#tokenCache = this.#tokenCache.filter(c => c.token !== token);
+      const alternatives = this.#picked.get(token);
+      if (!alternatives) throw e;
+      this.#picked.delete(token);
       const fresh = await this.#obtain(alternatives[0]);
       this.#picked.set(fresh, alternatives);
       this.#renewed.set(token, fresh);
@@ -1709,7 +1832,12 @@ export class HEM {
    * @param {object} [opts]
    * @param {number} [opts.expSeconds=300]  Requested token lifetime (the device's own
    *   default without one would be 60 s)
-   * @param {string} [opts.ctx]  1..64 bytes of UTF-8, copied into the token
+   * @param {string|object} [opts.ctx]  What the token is for, copied into it: a text of
+   *   1..64 bytes of UTF-8 (1..255 on firmware 1.4), or on firmware 1.4 an object that also
+   *   limits the token - `{ l: 'label', u: <uses>, h: messageHash(msg) }` (DEV-540 / DEV-559).
+   *   A token with `u` or `h` is not cached: each call makes a new one.
+   * @param {boolean} [opts.usesForce=false]  Firmware 1.4: when 64 tokens with `ctx.u` are live,
+   *   end the oldest instead of the 409 (`uses_limit`) the login gets without it
    * @param {boolean} [opts.remember=true]  Remember the password for the scopes
    *   that follow. With `false` it is used for this call alone and the next
    *   scope needs the password typed again — v1's "save password for this
@@ -1721,16 +1849,22 @@ export class HEM {
    * @returns {Promise<string>}  JWT token
    * @throws {HemError} `auth_password_required` without a password and nothing
    *   remembered for this device boot; `plain_http_login` against an `http://`
-   *   base URL without `allowPlainHttpLogin` (a cached token is still returned)
+   *   base URL without `allowPlainHttpLogin` (a cached token is still returned);
+   *   `fw_unsupported` for a ctx object, a ctx over 64 bytes or usesForce on
+   *   firmware 1.3; `uses_limit` (409) when 64 limited tokens are live
    */
   async authorizePassword(password, scope, opts) {
-    const { expSeconds = 300, remember = true, ctx = null } = optsArg('authorizePassword', arguments, 2);
+    const { expSeconds = 300, remember = true, ctx = null, usesForce = false } = optsArg('authorizePassword', arguments, 2);
     checkScope(scope);
-    checkTokenCtx('authorizePassword', ctx);
-    await this.#bootCheck();   // DEV-535: never a token of the device's previous boot
-    const cached = this.#cacheFind(scope, ctx);
-    if (cached) return cached;
-    this.#refusePlainHttp('Password login');   // DEV-532: before any request
+    const form = tokenCtx('authorizePassword', ctx);
+    // Without a password any live token will do. With one typed, only a token of
+    // the current session key: after a reboot a cached token is dead, and a
+    // person signing in again must not get it (2026-11-25, Manager sign-in).
+    if (!password) {
+      const cached = this.#cacheFind(scope, form);
+      if (cached) return cached;
+    }
+    if (form?.v14 || usesForce) await this.#needs('1.4.0', usesForce ? 'usesForce' : 'This ctx');
 
     // DEV-532: without a password only a remembered session key will do. One
     // that is gone or out of its keyCacheTtl is known without asking the device.
@@ -1740,12 +1874,17 @@ export class HEM {
       this.#sessionKey = null;
       throw new HemError('Password required (no remembered password for this device boot)', { code: 'auth_password_required' });
     };
+    this.#refusePlainHttp('Password login');   // DEV-532: before any request (a cached token was served above)
     if (!password) remembered();
 
     // Phase 1 -- get challenge (always needed for fresh jti + spk)
     const challenge = await this.#req('GET', `${this.#baseUrl}/api/auth/token`);
-    this.#seeSpk(challenge?.spk);   // DEV-535: a new spk drops the tokens of the old boot
+    this.#seeSpk(challenge?.spk);   // a new spk makes the remembered K_s worthless
     // { eid: string (stable salt), spk: base64 (device X25519 pubkey), jti: string (nonce) }
+    if (password) {
+      const cached = this.#cacheFind(scope, form, challenge.spk);
+      if (cached) return cached;
+    }
 
     // Sign with the password, or with what a previous call kept. Whether to keep
     // it is the caller's to decide: a UI that offers "remember the password for
@@ -1775,7 +1914,7 @@ export class HEM {
         throw new HemError('Password required (no remembered password for this device boot)', { code: 'auth_password_required' });
       }
     }
-    const token = await this.#authorizeWithSession(session, challenge, scope, expSeconds, ctx);
+    const token = await this.#authorizeWithSession(session, challenge, scope, expSeconds, form, usesForce);
     // DEV-532: remembered only once the device took it - a refused password is
     // not kept and does not replace the remembered one.
     if (password && remember) this.#sessionKey = session;
@@ -1799,7 +1938,8 @@ export class HEM {
    * @param {string|string[]} scope  As authorizePassword
    * @param {object} [opts]
    * @param {number} [opts.expSeconds=300]  As authorizePassword
-   * @param {string} [opts.ctx]  1..64 bytes of UTF-8, copied into the token
+   * @param {string|object} [opts.ctx]  As authorizePassword
+   * @param {boolean} [opts.usesForce=false]  As authorizePassword
    * @param {boolean} [opts.legacy=false]  Device personalised by the v1 Manager,
    *   whose master key came from the BIP39 seed at a one-nibble offset.
    * @returns {Promise<string>}  JWT token
@@ -1808,10 +1948,11 @@ export class HEM {
    *   exposed the same way a password is. Nothing is remembered for later calls.
    */
   async authorizeMaster(mnemonic, scope, opts) {
-    const { expSeconds = 300, legacy = false, ctx = null } = optsArg('authorizeMaster', arguments, 2);
+    const { expSeconds = 300, legacy = false, ctx = null, usesForce = false } = optsArg('authorizeMaster', arguments, 2);
     checkScope(scope);
-    checkTokenCtx('authorizeMaster', ctx);
+    const form = tokenCtx('authorizeMaster', ctx);
     this.#refusePlainHttp('Master secret login');   // DEV-532: before any request
+    if (form?.v14 || usesForce) await this.#needs('1.4.0', usesForce ? 'usesForce' : 'This ctx');
     // No cache read here, deliberately. A cached token for this scope may have
     // come from the password, and a caller asking to authorise with the master
     // secret is asking for that key in particular — handing back a token the
@@ -1825,19 +1966,19 @@ export class HEM {
     seed.fill(0);
 
     const challenge = await this.#req('GET', `${this.#baseUrl}/api/auth/token`);
-    this.#seeSpk(challenge?.spk);   // DEV-535: a new spk drops the tokens of the old boot
+    this.#seeSpk(challenge?.spk);   // a new spk makes the remembered K_s worthless
     // DEV-532: the same K_s signing path as a password, used for this call only -
     // the master key's session key is never written to #sessionKey.
     const session = { iss: keys.pubkeyB64, ks: await sessionHmacKey(keys.privKey, challenge.spk) };
     keys = null;
-    return this.#authorizeWithSession(session, challenge, scope, expSeconds, ctx);
+    return this.#authorizeWithSession(session, challenge, scope, expSeconds, form, usesForce);
   }
 
   /**
    * Sign the device's challenge with the session key `ks` (HMAC key K_s) as
    * `iss` and exchange it for a scoped token. DEV-532: was #authorizeWithKeys.
    */
-  async #authorizeWithSession({ iss, ks }, challenge, scope, expSeconds, ctx = null) {
+  async #authorizeWithSession({ iss, ks }, challenge, scope, expSeconds, form = null, usesForce = false) {
     const iat = Math.floor(Date.now() / 1000) - 5;   // -5s for clock drift
     const payload = {
       jti: challenge.jti,
@@ -1847,14 +1988,20 @@ export class HEM {
       iss,   // our X25519 public key as standard base64
       scope,
     };
-    if (ctx) payload.ctx = ctx;
+    if (form) payload.ctx = form.value;
+    if (usesForce) payload.uses_force = true;   // FW 1.4: an instruction for this login, a claim of the auth JWT
 
     const ejwt = await this.#buildEjwt(ks, payload);   // DEV-532
-    const resp = await this.#req('POST', `${this.#baseUrl}/api/auth/token`, { auth: ejwt });
+    let resp;
+    try {
+      resp = await this.#req('POST', `${this.#baseUrl}/api/auth/token`, { auth: ejwt });
+    } catch (e) {
+      throw usesLimit(e, form);
+    }
 
     if (!resp.token) throw new HemError('No token in auth response', { code: 'auth_failed' });
 
-    this.#cacheStore(scope, resp.token, ctx);
+    this.#cacheStore(scope, resp.token, form, challenge.spk);
     return resp.token;
   }
 
@@ -1987,7 +2134,17 @@ export class HEM {
    * request to the app, not a guarantee: what the app did is in the token's
    * `actx`, signed by the app, and that is what a verifier checks.
    *
-   * @param {string} [opts.ctx]        1..64 bytes of UTF-8 (with `require` added), copied into the token
+   * Firmware 1.4 takes `ctx` as an object (DEV-540 / DEV-559), and there
+   * `require` and `ttl` become its `uv` and `t` (a text ctx goes in as `l`):
+   * the device then holds the token to them - `t` cuts a later `exp` the person
+   * chose - instead of passing words the app may read. An Authenticator that
+   * knows only the text ctx may not show such a request at all. Without
+   * `require`, `ttl` or an object the request is the same as on 1.3.
+   *
+   * @param {string|object} [opts.ctx]  A text of 1..64 bytes of UTF-8 (1..255 on firmware 1.4),
+   *   copied into the token; or on firmware 1.4 an object `{ l, u, h, t, uv }` (see
+   *   authorizePassword; `t` 60..43200 s and `uv` 'bio' | 'pin' are for the phone only).
+   *   A token with `u` or `h` is not cached.
    * @param {{uv?: 'bio'|'pin'}} [opts.require]  What the app must ask of its user
    * @param {string} [opts.note]       1..128 bytes of UTF-8 shown with the request on the phone
    * @param {Function} [opts.onNarrowed] Called with { asked, granted, missing, token } when the
@@ -1998,7 +2155,15 @@ export class HEM {
    *   throws `scope_narrowed` (its `data` is the object onNarrowed gets) and caches nothing.
    * @param {number} [opts.ttl]        How long the token should live, 60..43200 s, sent as
    *   `ttl=<s>` in ctx: the Authenticator starts its period choice there (15 min without
-   *   it), the person may choose another. The module cuts any token at 12 h.
+   *   it), the person may choose another. The module cuts any token at 12 h. On firmware
+   *   1.4 it is `ctx.t`: the longest lifetime, which the module enforces.
+   * @param {boolean} [opts.usesForce=false]  Firmware 1.4: send `uses_force` with the
+   *   authreply - when 64 tokens with `ctx.u` are live, the oldest is ended
+   * @param {() => boolean|Promise<boolean>} [opts.onUsesLimit]  Firmware 1.4: called when
+   *   ext/token answers 409 to a token with `ctx.u` (64 such tokens live, or the device
+   *   busy). Resolve true - after asking the person - and the same approval is sent again
+   *   with `uses_force`; otherwise the call throws `uses_limit`. The approval is good for
+   *   180 s from the request.
    * @param {number} [opts.pollInterval=2000]  Poll interval in ms
    * @param {number} [opts.pollTimeout=60000]  Max wait time in ms
    * @param {Function} [opts.onPending]        Called each poll while waiting (no args)
@@ -2011,6 +2176,8 @@ export class HEM {
     require: need = null,
     note = null,
     ttl = null,
+    usesForce = false,
+    onUsesLimit = null,
     onNarrowed = null,
     requireAll = false,
     pollInterval = 2_000,
@@ -2020,12 +2187,16 @@ export class HEM {
     signal = null,
   } = {}) {
     checkScope(scope);
-    ctx = remoteCtx(ctx, need, ttl);
     if (note !== null && !inUtf8Len(note, 1, LIMITS.remoteNote)) {
       throw new HemError(`authorizeRemote: note is 1..${LIMITS.remoteNote} bytes of UTF-8`, { code: 'invalid_arg' });
     }
-    await this.#bootCheck();   // DEV-535
-    const cached = this.#cacheFind(scope, ctx);
+    // The text form of 1.3, unless the caller gave an object, or asks for uv / t
+    // of a module that holds the token to them (firmware 1.4).
+    const object = ctx !== null && typeof ctx === 'object';
+    const asObject = object || ((need != null || ttl != null) && fwAtLeast(await this.firmware().catch(() => null), '1.4.0'));
+    const form = tokenCtx('authorizeRemote', asObject ? remoteObject(ctx, need, ttl) : remoteCtx(ctx, need, ttl), { remote: true });
+    if (form?.v14 || usesForce) await this.#needs('1.4.0', usesForce ? 'usesForce' : 'This ctx');
+    const cached = this.#cacheFind(scope, form);
     if (cached) return cached;
 
     // Step 1: broker session EPK
@@ -2034,7 +2205,7 @@ export class HEM {
     // Step 2: the device seals the scope for every paired phone. How long the
     // token lives is the phone's answer (`exp` of its authreply), not ours.
     const request = { ...session, scope };
-    if (ctx) request.ctx = ctx;
+    if (form) request.ctx = form.value;
     if (note) request.note = note;
     const challenge = await this.#req('POST', `${this.#baseUrl}/api/auth/ext/request`, request);
 
@@ -2056,10 +2227,20 @@ export class HEM {
     if (result.deny) throw new HemError('Auth denied by user', { code: 'denied' });
     if (!result.authreply) throw new HemError('Missing authreply', { code: 'broker_error' });
 
-    // Step 5b: exchange authreply for JWT
-    const resp = await this.#req('POST', `${this.#baseUrl}/api/auth/ext/token`, {
-      authreply: result.authreply,
-    });
+    // Step 5b: exchange authreply for JWT. FW 1.4: a 409 to a token with ctx.u
+    // may be the 64 live limited tokens - the approval stands, and is sent once
+    // more with uses_force when the caller says so.
+    const exchange = (force) => this.#req('POST', `${this.#baseUrl}/api/auth/ext/token`,
+      force ? { authreply: result.authreply, uses_force: true } : { authreply: result.authreply });
+    let resp;
+    try {
+      resp = await exchange(usesForce);
+    } catch (e) {
+      const limit = usesForce ? e : usesLimit(e, form);
+      if (limit === e || limit.code !== 'uses_limit') throw limit;
+      if (!onUsesLimit || !(await onUsesLimit())) throw limit;
+      resp = await exchange(true);
+    }
 
     if (!resp.token) throw new HemError('No token in ext/token response', { code: 'auth_failed' });
 
@@ -2079,7 +2260,7 @@ export class HEM {
       if (requireAll) throw new HemError(`authorizeRemote: the phone did not approve ${missing.join(' ')}`, { code: 'scope_narrowed', data: narrowed });
     }
 
-    this.#cacheStore(scope, resp.token, ctx);
+    this.#cacheStore(scope, resp.token, form);
     return resp.token;
   }
 
@@ -2212,7 +2393,7 @@ export class HEM {
     if (!epk) throw new HemError('No epk from broker', { code: 'broker_error' });
 
     // Step 3 -- device ext-auth challenge
-    const challenge = await this.#req('POST', `${this.#baseUrl}/api/auth/ext/init`, { epk }, token);
+    const challenge = await this.#req('POST', `${this.#baseUrl}/api/auth/ext/init`, { epk }, token).catch((e) => this.#tooManyPhones(e));
 
     // Step 4 -- broker registration session -> rid + QR link
     const reg = await this.#broker.registerInit({ epk, eid: challenge.eid, request: challenge.request });
@@ -2246,7 +2427,7 @@ export class HEM {
 
     // Step 7 -- validate the pairing on the device
     const confirmation = await this.#req('POST', `${this.#baseUrl}/api/auth/ext/validate`,
-      { pid: reply.pid, reply: reply.reply }, token);
+      { pid: reply.pid, reply: reply.reply }, token).catch((e) => this.#tooManyPhones(e));
 
     // Step 8 -- finalise the pairing on the broker
     return this.#broker.registerFinalise(rid, confirmation);
@@ -2265,6 +2446,17 @@ export class HEM {
    * @param {string} token  Bearer JWT
    * @returns {Promise<{nonce: string, mac: string, eid: string, epk: string}>}
    */
+  /**
+   * FW 1.4 (DEV-560): ext/init and ext/validate answer 409 when 8 apps are
+   * paired - said as `too_many_phones`. On 1.3 a 409 is the device busy.
+   */
+  async #tooManyPhones(e) {
+    if (e instanceof HemError && e.status === 409 && fwAtLeast(await this.firmware().catch(() => null), '1.4.0')) {
+      throw new HemError('Eight phones are paired, the most the module takes: unpair one first', { code: 'too_many_phones', status: 409, data: e.data });
+    }
+    throw e;
+  }
+
   async getExtAuthMac(token) {
     token = await this.#auto(token, 'getExtAuthMac');   // DEV-535: none passed - the SDK picks it
     const config = await this.#req('GET', `${this.#baseUrl}/api/system/config`, null, token);
@@ -3296,7 +3488,9 @@ export class HEM {
    *          release builds; the bootloader fields only when its publisher is the firmware's
    */
   async getVersion({ token = null, ...opts } = {}) {
-    return this.#req('GET', `${this.#baseUrl}/api/system/version`, null, token, opts);
+    const version = await this.#req('GET', `${this.#baseUrl}/api/system/version`, null, token, opts);
+    this.#fw = parseFirmware(version);   // FW 1.4: what firmware() answers
+    return version;
   }
 
   /**
@@ -3596,19 +3790,26 @@ export class HEM {
   /**
    * Verify the firmware image previously uploaded with uploadFirmware(). The
    * device checks the signature in the background: it answers 201 or 202 while
-   * it is still at it, and this resolves null then; 200 (no body) means the
-   * image passed and resolves true. A failed check is 406 and throws.
-   * waitFirmwareCheck() does the polling.
+   * it is still at it, and this resolves null then. A failed check is 406 and
+   * throws. waitFirmwareCheck() does the polling.
+   *
+   * The image passed: firmware 1.3 answers 200 with no body and this resolves
+   * true. Firmware 1.4 (DEV-530) answers 200 with a challenge for the broker,
+   * `{ fws, newfws, epk, nonce, mac, genuine?, sig? }`, and this resolves that
+   * object: the install needs the broker's approval of it, within 60 s, and
+   * every 200 makes a new challenge and drops the previous one - so do not call
+   * this again before installCheckedFirmware(token, check).
    *
    * Required scope: 'system:upgrade' or 'system:config'
    *
    * @param {string} token  Bearer JWT
-   * @returns {Promise<true|null>}  null while the device is still checking
+   * @returns {Promise<true|object|null>}  null while the device is still checking
    */
   async checkFirmware(token, { signal = null } = {}) {
     token = await this.#auto(token, 'checkFirmware');   // DEV-535: none passed - the SDK picks it
     const r = await this.#req('GET', `${this.#baseUrl}/api/system/upgrade/check_fw`, null, token, { signal, withStatus: true });
-    return r.status === 200 ? true : null;
+    if (r.status !== 200) return null;
+    return r.data && typeof r.data === 'object' && r.data.nonce ? r.data : true;
   }
 
   /**
@@ -3618,7 +3819,8 @@ export class HEM {
    *
    * @param {string} token
    * @param {object} [opts]  pollInterval (4 s), pollTimeout (3 min), onPending, signal
-   * @returns {Promise<true>}  The image passed
+   * @returns {Promise<true|object>}  The image passed: true (firmware 1.3) or the
+   *   challenge for the broker (1.4) - hand it to installCheckedFirmware()
    */
   waitFirmwareCheck(token, { pollInterval = 4_000, pollTimeout = 180_000, onPending = null, signal = null } = {}) {
     return pollUntil(() => this.checkFirmware(token, { signal }), 'The firmware check did not finish in time', { pollInterval, pollTimeout, onPending, signal });
@@ -3627,14 +3829,61 @@ export class HEM {
   /**
    * Install the verified firmware image. The device reboots afterwards.
    *
+   * Firmware 1.3: GET install_fw. Firmware 1.4 (DEV-530) installs only with the
+   * broker's approval of the challenge checkFirmware() returned: POST install_fw
+   * with `approval`, the answer of Broker.firmwareValidate() as it came; a GET
+   * there is 404, so without `approval` this throws `fw_approval_required`.
+   * installCheckedFirmware() does both. The upgrade from 1.3 to 1.4 is the 1.3
+   * way: the module that answers is the old one.
+   *
    * Required scope: 'system:upgrade' or 'system:config'
    *
    * @param {string} token  Bearer JWT
+   * @param {object} [opts]
+   * @param {object} [opts.approval]  Firmware 1.4: `{ iss, response }` from the broker
    * @returns {Promise<object>}
+   * @throws {HemError} `fw_approval_required` on firmware 1.4 without `approval`; on 1.4
+   *   406 = the approval did not match, 409 = no valid challenge (check again)
    */
-  async installFirmware(token) {
+  async installFirmware(token, { approval = null } = {}) {
     token = await this.#auto(token, 'installFirmware');   // DEV-535: none passed - the SDK picks it
-    return this.#req('GET', `${this.#baseUrl}/api/system/upgrade/install_fw`, null, token);
+    const url = `${this.#baseUrl}/api/system/upgrade/install_fw`;
+    let r;
+    if (approval) {
+      r = await this.#req('POST', url, approval, token);
+    } else {
+      if (fwAtLeast(await this.firmware().catch(() => null), '1.4.0')) {
+        throw new HemError('Firmware 1.4 installs only with the approval of the broker: installCheckedFirmware(token, check)', { code: 'fw_approval_required' });
+      }
+      r = await this.#req('GET', url, null, token);
+    }
+    this.#fw = undefined;   // the module comes back with another firmware: read it again
+    return r;
+  }
+
+  /**
+   * Install the image waitFirmwareCheck() / checkFirmware() passed, the way its
+   * firmware wants it: `true` (1.3) installs at once; a challenge (1.4) goes to
+   * the broker (Broker.firmwareValidate) and its answer to the module. All of it
+   * has to fit in 60 s of the check, and the broker's answer works once.
+   *
+   * In practice: called right after waitFirmwareCheck(), with what it returned.
+   *
+   * Required scope: 'system:upgrade' or 'system:config'
+   *
+   * @param {string} token  Bearer JWT
+   * @param {true|object} check  What the check resolved
+   * @returns {Promise<object>}
+   * @throws {HemError} `fw_device`, `fw_not_allowed`, `fw_unknown` from the broker
+   *   (see Broker.firmwareValidate), `broker_error` / `network` when it cannot be reached
+   */
+  async installCheckedFirmware(token, check) {
+    if (check === true) return this.installFirmware(token);
+    if (!check || typeof check !== 'object') {
+      throw new HemError('installCheckedFirmware: check is what waitFirmwareCheck() resolved', { code: 'invalid_arg' });
+    }
+    const approval = await this.#broker.firmwareValidate(check);
+    return this.installFirmware(token, { approval });
   }
 
   /**
@@ -4451,8 +4700,29 @@ function remoteCtx(ctx, need, ttl = null) {
     parts.push(`ttl=${ttl}`);
   }
   const out = parts.join(';');
-  if (!inUtf8Len(out, 0, LIMITS.tokenCtx)) throw new HemError(`authorizeRemote: ctx is at most ${LIMITS.tokenCtx} bytes of UTF-8`, { code: 'invalid_arg' });
+  if (!inUtf8Len(out, 0, LIMITS.tokenCtx14)) throw new HemError(`authorizeRemote: ctx is at most ${LIMITS.tokenCtx14} bytes of UTF-8 (${LIMITS.tokenCtx} before firmware 1.4)`, { code: 'invalid_arg' });
   return out || null;
+}
+
+/**
+ * The ctx object of the phone login on firmware 1.4: the caller's object, or a
+ * text as its label `l`, with `require.uv` as `uv` and `ttl` as `t`. tokenCtx()
+ * checks the values; a key given twice with two values is refused here.
+ */
+function remoteObject(ctx, need, ttl) {
+  const out = ctx === null || ctx === undefined ? {} : typeof ctx === 'object' ? { ...ctx } : { l: String(ctx) };
+  if (need != null) {
+    const unknown = Object.keys(need).filter((k) => k !== 'uv');
+    if (unknown.length) throw new HemError(`authorizeRemote: require takes { uv: 'bio' | 'pin' }`, { code: 'invalid_arg' });
+  }
+  const add = (k, v) => {
+    if (v === undefined || v === null) return;
+    if (out[k] !== undefined && out[k] !== v) throw new HemError(`authorizeRemote: ctx.${k} and the option for it disagree`, { code: 'invalid_arg' });
+    out[k] = v;
+  };
+  add('uv', need?.uv);
+  add('t', ttl);
+  return out;
 }
 
 /**

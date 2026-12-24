@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import nodeCrypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { HEM, Broker, Attest, HemError, REQUIRED_SCOPES, jwtParse, pairingCode, verifyLog, verifyLoggerKey, generateMnemonic, entropyToMnemonic, mnemonicToEntropy, validateMnemonic, BIP39_WORDS, hpkeSendExport } from '../hem-sdk.js';
+import { HEM, Broker, Attest, HemError, REQUIRED_SCOPES, jwtParse, messageHash, pairingCode, verifyLog, verifyLoggerKey, generateMnemonic, entropyToMnemonic, mnemonicToEntropy, validateMnemonic, BIP39_WORDS, hpkeSendExport } from '../hem-sdk.js';
 
 const b64 = (bytes) => Buffer.from(bytes).toString('base64');
 const b64url = (bytes) => Buffer.from(bytes).toString('base64url');
@@ -81,7 +81,7 @@ async function handle(req, res) {
     assert.equal(body.checked, 'ok');
     return json(res, 200, { status: 'ok', newfws: 'v2.0.1+/x', newuis: null });
   }
-  if (path === '/dev/api/system/version') return json(res, 200, { hwv: '1', blv: '1', fwv: '2', fws: 'x', conf: 'PPA' });
+  if (path === '/dev/api/system/version') return json(res, 200, { hwv: '1', blv: '1', fwv: state.fwv ?? '2', fws: 'x', conf: 'PPA' });
   // DEV-535: one device boot. A reboot gives a new spk, restarts the uptime and
   // refuses every token issued before it (401), as the firmware does.
   if (path === '/dev/api/system/status') return json(res, 200, { uptime: Math.floor((Date.now() - state.bootAt) / 1000) });
@@ -116,6 +116,7 @@ async function handle(req, res) {
     const { ok, payload } = await verifyEjwt(body.auth);
     if (!ok) return json(res, 401, { error: 'bad signature' });
     if (state.userIss && payload.iss !== state.userIss) return json(res, 401, { error: 'not the userkey' });   // DEV-532 test: a wrong password
+    if (state.usesFull && payload.ctx?.u && payload.uses_force !== true) return json(res, 409);   // FW 1.4: 64 limited tokens live
     return json(res, 200, { token: fakeJwt({ scope: payload.scope, exp: payload.exp, sub: state.nextSub ?? 'U', boot: state.boot, ...(payload.ctx ? { ctx: payload.ctx } : {}) }) });
   }
   if (path === '/dev/api/auth/init' && req.method === 'GET') return json(res, 200, { eid: state.eid, spk: state.spkB64, jti: 'jti-init', exp: Math.floor(Date.now() / 1000) + 300 });
@@ -128,8 +129,10 @@ async function handle(req, res) {
   }
   if (path === '/dev/api/auth/ext/request') { state.extAsked = body.scope; return json(res, 200, { authreq: 'AUTHREQ', epk: body.epk }); }
   // the phone answers with what was asked, unless a test sets what it approves (state.extGranted)
+  if (path === '/dev/api/auth/ext/token' && state.usesFull && body.uses_force !== true) return json(res, 409);
   if (path === '/dev/api/auth/ext/token') return json(res, 200, { token: fakeJwt({ scope: state.extGranted ?? state.extAsked ?? 'remote', exp: Math.floor(Date.now() / 1000) + 300 }) });
   if (path === '/dev/api/keymgmt/update') return json(res, 200, {});
+  if (path === '/dev/api/auth/ext/init' && state.phonesFull) return json(res, 409);   // FW 1.4 (DEV-560): 8 apps paired
   if (path === '/dev/api/auth/ext/init') return json(res, 200, { eid: state.eid, request: 'REQUEST-JWT' });
   if (path === '/dev/api/auth/ext/validate') return json(res, 200, { confirmed: body.pid });
   if (path === '/dev/api/auth/ext/mac') return json(res, 200, { nonce: 'N', mac: 'M', eid: state.eid });
@@ -140,8 +143,17 @@ async function handle(req, res) {
   }
   // The device verifies in the background: 202 while at it, 200 with the result once done.
   // The device answers the check with a status and no body (API 1.3, upgrade/check_fw, check_ui).
-  if (path === '/dev/api/system/upgrade/check_fw') return ++state.fwChecks < 3 ? json(res, 202) : json(res, 200);
+  if (path === '/dev/api/system/upgrade/check_fw') {
+    if (++state.fwChecks < 3) return json(res, 202);
+    if (!state.fwChallenge) return json(res, 200);
+    state.fwNonce = `N${state.fwChecks}`;   // FW 1.4 (DEV-530): every 200 is a new challenge
+    return json(res, 200, { fws: 'x', newfws: 'y', epk: 'EPK', nonce: state.fwNonce, mac: 'MAC', genuine: 'G', sig: 'S' });
+  }
   if (path === '/dev/api/system/upgrade/check_ui') return ++state.uiChecks === 1 ? json(res, 201) : json(res, state.uiFails ? 406 : 200);
+  if (path === '/dev/api/system/upgrade/install_fw' && req.method === 'POST') {
+    return body?.response === `R-${state.fwNonce}` ? json(res, 200, { installing: true }) : json(res, 406);
+  }
+  if (path === '/dev/api/system/upgrade/install_fw' && state.fwChallenge) return json(res, 404);   // FW 1.4: GET is gone
   if (path === '/dev/api/system/upgrade/install_fw') return json(res, 200, { installing: true });
   if (path === '/dev/api/keymgmt/create' || path === '/dev/api/keymgmt/derive') {
     return json(res, 200, { kid: 'NEW1', type: 'ATT,PKEY,ExDSA,' + body.type, label: body.label, created: 1738454400, updated: 1738454400, ...(body.return_pubkey ? { pubkey: b64([1, 2, 3]) } : {}) });
@@ -241,6 +253,10 @@ async function handle(req, res) {
   if (path === '/brk/notify/subscribers/delete') return json(res, 200, { deleted: body.pid });
   if (path === '/brk/notify/subscribers/test') return body.pid === 'GONE' ? json(res, 409, { e: 'token' }) : json(res, 200, { sent: true });
   if (path === '/brk/download/firmware/v2.0.1-_x/bin') { res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); return res.end(Buffer.from([1, 2, 3, 4, 5])); }
+  if (path === '/brk/firmware/validate') {
+    if (state.fwValidate) return json(res, state.fwValidate.status, state.fwValidate.body);
+    return json(res, 200, { iss: 'api.encedo.com', response: `R-${body.nonce}` });
+  }
   if (path === '/brk/domain/predefs') return json(res, 200, { prefix: ['my', 'dev'] });
   if (path.startsWith('/brk/domain/check/')) return json(res, state.domainTaken[path.split('/').pop()] ? 200 : 404, {});
   if (path.startsWith('/brk/domain/register/')) {
@@ -568,7 +584,7 @@ test('authorizeRemote require: what the app must ask of its user goes in ctx', a
   assert.equal(sentCtx(), undefined, 'nothing required: no ctx');
   await assert.rejects(hem.authorizeRemote('keymgmt:list', { require: { uv: 'face' } }), (e) => e.code === 'invalid_arg');
   await assert.rejects(hem.authorizeRemote('keymgmt:list', { require: { level: 3 } }), (e) => e.code === 'invalid_arg');
-  await assert.rejects(hem.authorizeRemote('keymgmt:list', { ctx: 'x'.repeat(60), require: { uv: 'bio' } }), (e) => e.code === 'invalid_arg');
+  await assert.rejects(hem.authorizeRemote('keymgmt:list', { ctx: 'x'.repeat(60), require: { uv: 'bio' } }), (e) => e.code === 'fw_unsupported', 'over 64 bytes: firmware 1.4');
 });
 
 test('authorizeRemote polls the broker until the phone answers', async () => {
@@ -1855,13 +1871,15 @@ test('device limits are checked before a request goes out', async () => {
   const kid = '00112233445566778899aabbccddeeff';
   const before = state.log.length;
   const bad = (e) => e instanceof HemError && e.code === 'invalid_arg';
-  await assert.rejects(hem.authorizePassword('correct horse', 'keymgmt:get', { ctx: 'x'.repeat(65) }), bad, 'token ctx 1..64');
+  const old = (e) => e instanceof HemError && e.code === 'fw_unsupported';
+  await assert.rejects(hem.authorizePassword('correct horse', 'keymgmt:get', { ctx: 'x'.repeat(65) }), old, 'token ctx 1..64 on firmware 1.3');
+  await assert.rejects(hem.authorizePassword('correct horse', 'keymgmt:get', { ctx: 'x'.repeat(256) }), bad, 'and never over 255');
   await assert.rejects(hem.authorizePassword('correct horse', 'keymgmt:get', { ctx: '' }), bad, 'an empty ctx too');
   await assert.rejects(hem.authorizeRemote('keymgmt:get', { note: 'n'.repeat(129) }), bad, 'note 1..128');
   // The firmware counts bytes of UTF-8 (strlen), so 33 x 'ż' (66 B) is over 64 although it is 33 characters.
-  await assert.rejects(hem.authorizePassword('correct horse', 'keymgmt:get', { ctx: 'ż'.repeat(33) }), bad, 'token ctx counted in UTF-8 bytes');
+  await assert.rejects(hem.authorizePassword('correct horse', 'keymgmt:get', { ctx: 'ż'.repeat(33) }), old, 'token ctx counted in UTF-8 bytes');
   await assert.rejects(hem.authorizeRemote('keymgmt:get', { note: 'ż'.repeat(65) }), bad, 'note counted in UTF-8 bytes');
-  await assert.rejects(hem.authorizeRemote('keymgmt:get', { ctx: 'ż'.repeat(30), require: { uv: 'pin' } }), bad, 'remote ctx with require counted in UTF-8 bytes');
+  await assert.rejects(hem.authorizeRemote('keymgmt:get', { ctx: 'ż'.repeat(30), require: { uv: 'pin' } }), old, 'remote ctx with require counted in UTF-8 bytes');
   await assert.rejects(hem.exdsaSign(token, kid, new Uint8Array(2049)), bad, 'msg 1..2048');
   await assert.rejects(hem.exdsaSign(token, kid, 'm', { alg: 'Ed25519ctx', ctx: new Uint8Array(256) }), bad, 'ctx 1..255');
   await assert.rejects(hem.mldsaVerify(token, kid, new Uint8Array(2049), new Uint8Array(1)), bad);
@@ -1871,7 +1889,9 @@ test('device limits are checked before a request goes out', async () => {
   await assert.rejects(hem.hpkeSeal(token, { kid }, new Uint8Array(2049)), bad);
   await assert.rejects(hem.getKeyPublicInfo(token, '../system/reboot'), bad, 'a KID in the path is 32 hex');
   await assert.rejects(hem.deleteKey(token, 'zz'), bad);
-  assert.equal(state.log.length, before, 'none of them reached the device');
+  const reached = state.log.slice(before).filter((e) => e.path !== '/dev/api/system/version');
+  assert.deepEqual(reached, [], 'none of them reached the device (the firmware version is read once, for the ctx over 64 bytes)');
+  assert.equal(state.log.slice(before).length - reached.length, 1, 'and only once, also when it holds no number');
 });
 
 test('authorizeRemote: a narrower token is returned and cached on what it holds; a wider one is refused (scope_widened)', async () => {
@@ -1990,11 +2010,10 @@ test('after a reboot authorizePassword with the password typed gets a new token,
   await hem.authorizePassword('correct horse', 'system:config');
   await hem.getStatus();
   assert.equal(hem.tokens.length, 1, 'a status changes nothing: the boot is told by the spk alone');
-  await rebootMock();                                   // a real reboot takes longer than the 10 s check interval
-  await new Promise((r) => setTimeout(r, 10_500));
+  await rebootMock();
   const posts = authPosts().length;
   const token = await hem.authorizePassword('correct horse', 'system:config');
-  assert.equal(authPosts().length, posts + 1, 'a new token (2026-11-25, Manager sign-in after a reboot)');
+  assert.equal(authPosts().length, posts + 1, 'a new token: a typed password looks only at tokens of the current spk (2026-11-25, Manager sign-in after a reboot)');
   await hem.getConfig(token);
 });
 
@@ -2009,26 +2028,25 @@ test('a picked token refused with 401 (a reboot the SDK did not see) is renewed 
   assert.deepEqual(asked, ['system:config'], 'the remembered password was of the old boot: the callback was asked');
 });
 
-test('a new spk in a login challenge is a new boot: the tokens of the old one are dropped (DEV-535)', async () => {
+test('a new spk drops the remembered password, not the tokens: a token leaves the cache at its exp or when refused (owner, 2026-12-25)', async () => {
   const hem = mk();
   await hem.authorizePassword('correct horse', 'system:config');
-  await rebootMock();                                   // new spk
-  await hem.authorizePassword('correct horse', 'keymgmt:list');   // asks for a challenge: sees the new spk
-  assert.deepEqual(hem.tokens.map((t) => t.scope), ['keymgmt:list'], 'the system:config token of the old boot is gone');
+  await rebootMock();                                   // new spk (on FW 1.4 also the 12 h rotation)
+  await assert.rejects(hem.authorizePassword(null, 'keymgmt:list'), (e) => e.code === 'auth_password_required', 'K_s was bound to the old spk');
+  await hem.authorizePassword('correct horse', 'keymgmt:list');
+  assert.deepEqual(hem.tokens.map((t) => t.scope).sort(), ['keymgmt:list', 'system:config'], 'the system:config token stays until it is refused');
 });
 
-test('before a cached token is used the SDK asks for the spk itself (at most every 10 s), so no request goes out with a token of the old boot (DEV-535)', async () => {
+test('a cached token the device refuses (401) leaves the cache alone; a picked one is replaced and the call goes through', async () => {
   const asked = [];
   const hem = mk({ authorize: async (scope) => { asked.push(scope); return hem.authorizePassword('correct horse', scope); } });
   await hem.authorizePassword('correct horse', 'system:config');
-  await rebootMock();
-  await new Promise((r) => setTimeout(r, 10_500));
-  const mark = state.log.length;
+  await hem.authorizePassword('correct horse', 'keymgmt:list');
+  await rebootMock();                                   // both tokens are dead now
   assert.equal((await hem.getConfig()).eid, state.eid);
-  const after = state.log.slice(mark).map((e) => `${e.method} ${e.path}`);
-  assert.equal(after[0], 'GET /dev/api/auth/token', 'the challenge first: its spk is new');
-  assert.ok(!state.log.slice(mark).some((e) => e.path === '/dev/api/system/config' && e.auth && jwtParse(e.auth.replace(/^Bearer /, ''))?.boot !== state.boot), 'no token of the old boot sent');
   assert.deepEqual(asked, ['system:config'], 'the remembered password was of the old boot: asked again');
+  assert.equal(hem.tokens.filter((t) => t.scope === 'system:config').length, 1, 'the refused token is gone, its replacement is there');
+  assert.ok(hem.tokens.some((t) => t.scope === 'keymgmt:list'), 'the token nobody used yet is still cached');
 });
 
 test('a device that refuses a challenge with 403 (no clock after a boot) hands the token over to authorize, which can check in first (DEV-535)', async () => {
@@ -2057,4 +2075,163 @@ test('testExtAuth: eight digits to one phone through the broker, with the MAC; a
   assert.deepEqual(await hem.testExtAuth(token, 'PID9', '00001234'), { code: '00001234', sent: true });
   await assert.rejects(hem.testExtAuth(token, 'PID9', '1234'), (e) => e.code === 'bad_input');
   await assert.rejects(hem.testExtAuth(token, 'GONE'), (e) => e.code === 'http_409');
+});
+
+// ---- firmware 1.4 -----------------------------------------------------------------
+
+const FW14 = 'Encedo nGINE FW v1.4.0';
+async function onFw14(fn) {
+  state.fwv = FW14;
+  try { return await fn(); } finally { state.fwv = undefined; }
+}
+
+test('firmware(): read once from system/version and kept; getVersion() refreshes it', async () => {
+  await onFw14(async () => {
+    const hem = mk();
+    const before = state.log.filter((e) => e.path === '/dev/api/system/version').length;
+    assert.deepEqual(await hem.firmware(), { text: FW14, major: 1, minor: 4, patch: 0, development: false });
+    await hem.firmware();
+    assert.equal(state.log.filter((e) => e.path === '/dev/api/system/version').length, before + 1, 'asked once');
+    state.fwv = 'v1.3.1-sim';
+    assert.equal((await hem.getVersion()).fwv, 'v1.3.1-sim');
+    assert.equal((await hem.firmware()).minor, 3, 'getVersion() refreshed it');
+  });
+  assert.equal(await mk().firmware(), null, 'no number in fwv: null');
+});
+
+test('an option of firmware 1.4 on 1.3 is refused before the request (fw_unsupported), never sent to be ignored', async () => {
+  state.fwv = 'Encedo nGINE FW v1.3.0';
+  try {
+    const hem = mk();
+    const old = (e) => e instanceof HemError && e.code === 'fw_unsupported' && e.data.needs === '1.4.0';
+    const posts = authPosts().length;
+    await assert.rejects(hem.authorizePassword('correct horse', 'keymgmt:list', { ctx: { l: 'x', u: 1 } }), old);
+    await assert.rejects(hem.authorizePassword('correct horse', 'keymgmt:list', { usesForce: true }), old);
+    await assert.rejects(hem.authorizeRemote('keymgmt:list', { ctx: { l: 'x' } }), old);
+    assert.equal(authPosts().length, posts, 'no login was sent');
+    await hem.authorizeRemote('keymgmt:list', { pollInterval: 5, require: { uv: 'bio' }, ttl: 600 });
+    assert.equal(state.log.filter((e) => e.path === '/dev/api/auth/ext/request').at(-1).body.ctx, 'uv=bio;ttl=600', 'require / ttl on 1.3: the text, as before');
+  } finally { state.fwv = undefined; }
+});
+
+test('ctx as an object (FW 1.4): checked whole, sent with its keys sorted; a token with u or h is never cached', async () => {
+  await onFw14(async () => {
+    const hem = mk();
+    const h = await messageHash('invoice 7');
+    assert.equal(h, nodeCrypto.createHash('sha256').update('invoice 7').digest('base64'));
+    const posts = authPosts().length;
+    const t1 = await hem.authorizePassword('correct horse', 'keymgmt:list', { ctx: { u: 1, l: 'invoice 7', h } });
+    const sent = JSON.parse(Buffer.from(authPosts().at(-1).body.auth.split('.')[1], 'base64url').toString()).ctx;
+    assert.deepEqual(Object.keys(sent), ['h', 'l', 'u'], 'keys sorted');
+    assert.deepEqual(jwtParse(t1).ctx, { h, l: 'invoice 7', u: 1 });
+    await hem.authorizePassword(null, 'keymgmt:list', { ctx: { l: 'invoice 7', u: 1, h } });
+    assert.equal(authPosts().length, posts + 2, 'not cached: a second login');
+    assert.equal(hem.tokens.length, 0);
+    await hem.authorizePassword(null, 'keymgmt:list', { ctx: { l: 'batch' } });
+    assert.ok(await hem.authorizePassword(null, 'keymgmt:list', { ctx: { l: 'batch' } }));
+    assert.equal(authPosts().length, posts + 3, 'a label alone limits nothing: cached');
+    await hem.authorizePassword(null, 'keymgmt:list', { ctx: 'y'.repeat(200) });   // 1..255 on 1.4
+
+    const bad = (e) => e instanceof HemError && e.code === 'invalid_arg';
+    for (const [ctx, why] of [
+      [{}, 'empty'], [{ x: 1 }, 'unknown key'], [{ h: 'abc' }, 'h not 32 bytes'], [{ u: 0 }, 'u 1..65535'], [{ u: 65536 }, 'u'],
+      [{ l: '' }, 'empty label'], [{ t: 600 }, 't is for the phone'], [{ uv: 'bio' }, 'uv is for the phone'], [{ l: 'z'.repeat(250) }, 'over 255 as JSON'],
+      ['{x', 'text starting with {'], ['!x', 'text starting with !'], [[1], 'an array'],
+    ]) await assert.rejects(hem.authorizePassword(null, 'keymgmt:list', { ctx }), bad, why);
+  });
+});
+
+test('usesForce and the 409 of 64 limited tokens (FW 1.4): uses_limit, and the same login again with uses_force', async () => {
+  await onFw14(async () => {
+    const hem = mk();
+    state.usesFull = true;
+    try {
+      await assert.rejects(hem.authorizePassword('correct horse', 'keymgmt:list', { ctx: { u: 3 } }), (e) => e.code === 'uses_limit' && e.status === 409);
+      assert.equal(hem.tokens.length, 0, 'nothing cached, and the password was not remembered: the device did not take it');
+      assert.ok(await hem.authorizePassword('correct horse', 'keymgmt:list', { ctx: { l: 'no u' } }), 'a ctx without u is not the limit');
+      assert.ok(await hem.authorizePassword(null, 'keymgmt:list', { ctx: { u: 3 }, usesForce: true }));
+      assert.equal(JSON.parse(Buffer.from(authPosts().at(-1).body.auth.split('.')[1], 'base64url').toString()).uses_force, true, 'a claim of the auth JWT');
+    } finally { state.usesFull = false; }
+  });
+});
+
+test('authorizeRemote on FW 1.4: require and ttl become ctx.uv / ctx.t of an object, a text ctx its label; 409 asks onUsesLimit', async () => {
+  await onFw14(async () => {
+    const hem = mk();
+    const sentCtx = () => state.log.filter((e) => e.path === '/dev/api/auth/ext/request').at(-1).body.ctx;
+    await hem.authorizeRemote('keymgmt:list', { pollInterval: 5, ctx: 'oidc', require: { uv: 'pin' }, ttl: 900 });
+    assert.deepEqual(sentCtx(), { l: 'oidc', t: 900, uv: 'pin' });
+    hem.clearKeys();
+    await hem.authorizeRemote('keymgmt:list', { pollInterval: 5, ctx: 'oidc' });
+    assert.equal(sentCtx(), 'oidc', 'nothing more asked: the text, which an older app shows too');
+    hem.clearKeys();
+    await assert.rejects(hem.authorizeRemote('keymgmt:list', { ctx: { uv: 'bio' }, require: { uv: 'pin' } }), (e) => e.code === 'invalid_arg', 'two answers for uv');
+
+    state.usesFull = true;
+    try {
+      await assert.rejects(hem.authorizeRemote('keymgmt:list', { pollInterval: 5, ctx: { l: 'pay', u: 1 } }), (e) => e.code === 'uses_limit');
+      let asked = 0;
+      const token = await hem.authorizeRemote('keymgmt:list', { pollInterval: 5, ctx: { l: 'pay', u: 1 }, onUsesLimit: () => { asked++; return true; } });
+      assert.ok(token);
+      assert.equal(asked, 1);
+      const tries = state.log.filter((e) => e.path === '/dev/api/auth/ext/token').slice(-2).map((e) => e.body);
+      assert.deepEqual(tries.map((b) => b.uses_force), [undefined, true], 'the same approval, sent again with uses_force');
+      assert.equal(tries[0].authreply, tries[1].authreply);
+    } finally { state.usesFull = false; }
+  });
+});
+
+test('pairing on FW 1.4: a ninth phone is too_many_phones (409 of ext/init); on 1.3 a 409 stays what it was', async () => {
+  state.phonesFull = true;
+  try {
+    const hem = mk();
+    const token = await hem.authorizePassword('correct horse', 'system:config');
+    await assert.rejects(hem.registerExtAuth(token, { onQrCode: () => {} }), (e) => e.code === 'http_409', '1.3: busy');
+    await onFw14(async () => {
+      const hem14 = mk();
+      const t14 = await hem14.authorizePassword('correct horse', 'system:config');
+      await assert.rejects(hem14.registerExtAuth(t14, { onQrCode: () => {} }), (e) => e.code === 'too_many_phones' && e.status === 409);
+    });
+  } finally { state.phonesFull = false; }
+});
+
+test('firmware install on FW 1.4: check_fw hands over a challenge, the broker approves it, POST install_fw (DEV-530)', async () => {
+  await onFw14(async () => {
+    state.fwChallenge = true;
+    try {
+      const hem = mk();
+      const token = await hem.authorizePassword('correct horse', 'system:config');
+      await hem.uploadFirmware(token, new Uint8Array([1, 2, 3]));
+      const check = await hem.waitFirmwareCheck(token, { pollInterval: 5 });
+      assert.equal(check.nonce, state.fwNonce, 'the challenge, not true');
+      await assert.rejects(hem.installFirmware(token), (e) => e.code === 'fw_approval_required', 'a GET would be 404');
+      const checks = state.fwChecks;
+      assert.deepEqual(await hem.installCheckedFirmware(token, check), { installing: true });
+      assert.equal(state.fwChecks, checks, 'check_fw was not asked again in between (it would drop the challenge)');
+      const validate = state.log.filter((e) => e.path === '/brk/firmware/validate').at(-1);
+      assert.deepEqual(validate.body, check, 'the challenge went to the broker unchanged');
+      const install = state.log.filter((e) => e.path === '/dev/api/system/upgrade/install_fw').at(-1);
+      assert.deepEqual({ method: install.method, body: install.body }, { method: 'POST', body: { iss: 'api.encedo.com', response: `R-${check.nonce}` } });
+
+      for (const [status, body, code] of [[400, { e: 'device' }, 'fw_device'], [403, {}, 'fw_not_allowed'], [404, {}, 'fw_unknown']]) {
+        state.fwValidate = { status, body };
+        await assert.rejects(hem.installCheckedFirmware(token, check), (e) => e.code === code && e.status === status, code);
+      }
+      state.fwValidate = { status: 500, body: {} };
+      await assert.rejects(hem.installCheckedFirmware(token, check), (e) => e.code === 'http_500', 'anything else as it came');
+      await assert.rejects(hem.installCheckedFirmware(token, null), (e) => e.code === 'invalid_arg');
+    } finally { state.fwChallenge = false; state.fwValidate = null; }
+  });
+});
+
+test('firmware install on FW 1.3: check_fw 200 without a body is true, and installCheckedFirmware is the GET of before', async () => {
+  const hem = mk();
+  const token = await hem.authorizePassword('correct horse', 'system:config');
+  const asked = state.log.filter((e) => e.path === '/brk/firmware/validate').length;
+  await hem.uploadFirmware(token, new Uint8Array([1, 2, 3]));
+  const check = await hem.waitFirmwareCheck(token, { pollInterval: 5 });
+  assert.equal(check, true);
+  assert.deepEqual(await hem.installCheckedFirmware(token, check), { installing: true });
+  assert.equal(state.log.filter((e) => e.path === '/dev/api/system/upgrade/install_fw').at(-1).method, 'GET');
+  assert.equal(state.log.filter((e) => e.path === '/brk/firmware/validate').length, asked, 'no broker');
 });

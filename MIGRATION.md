@@ -1,5 +1,55 @@
 # Upgrading the SDK
 
+## Firmware 1.4, part 1: version, token ctx, token cache, firmware install (2026-12-25)
+
+Nothing breaks on firmware 1.3: a call that worked before works the same way.
+What changes for every consumer is the token cache, and on firmware 1.4 the
+firmware install.
+
+- **The token cache (owner, 2026-12-25).** A token leaves the cache at its
+  `exp`, or when the device refuses it with 401 - that token alone. A new
+  `spk` no longer drops the tokens (firmware 1.4 makes a new one every 12 h
+  and a token of the previous one lives to its own `exp`, DEV-533); it drops
+  only the remembered password, K_s = X25519(user_sk, spk), which is bound to
+  one spk. The SDK no longer asks for a login challenge before handing out a
+  cached token (DEV-535's check every 10 s is gone). After a reboot of a 1.3
+  module the first request with each cached token gets 401: a token the SDK
+  picked is replaced and the request repeated, as before; a token the caller
+  passed throws `http_401`, as before, and is gone from the cache.
+  `authorizePassword` with a password typed takes a cached token only of the
+  current spk, so signing in after a reboot still gets a new token.
+- **`firmware()`** (new): the firmware the module runs, read once from
+  `getVersion()` (which refreshes it). An option of firmware 1.4 on a 1.3
+  module throws `fw_unsupported` before any request - a 1.3 module would
+  ignore it without a word.
+- **`ctx`** of a login (`authorizePassword`, `authorizeMaster`,
+  `authorizeRemote`): a text of 1..64 bytes as before, 1..255 on firmware 1.4;
+  a text starting with `{` or `!` throws `invalid_arg` (the firmware reserves
+  them, DEV-549). On firmware 1.4 also an object, `{ h, l, u }` and for the
+  phone `t`, `uv` (DEV-540 / DEV-559); `messageHash(data)` (new export) makes
+  `h`. A token with `u` or `h` is never cached. `usesForce` and, for the
+  phone, `onUsesLimit` answer the 409 of 64 live limited tokens, which is
+  thrown as `uses_limit`.
+- **`authorizeRemote` on firmware 1.4** sends `require` and `ttl` as `ctx.uv`
+  and `ctx.t` of an object (a text ctx becomes its label `l`), which the module
+  enforces. An Authenticator that knows only the text ctx may not show such a
+  request: release the new Authenticator first. Without `require`, `ttl` or an
+  object the request is the text of 1.3.
+- **Firmware install on 1.4 (DEV-530).** `checkFirmware` / `waitFirmwareCheck`
+  resolve the broker's challenge instead of `true`; `installFirmware(token)`
+  throws `fw_approval_required` there (a GET is 404).
+  `installCheckedFirmware(token, check)` (new) does both firmware: `true`
+  installs at once as before, a challenge goes to `Broker.firmwareValidate`
+  (new: `fw_device`, `fw_not_allowed`, `fw_unknown`) and its answer to
+  `installFirmware(token, { approval })` (POST). 60 s from the check; do not
+  check again in between.
+- **Pairing on 1.4:** a 409 of ext/init or ext/validate is `too_many_phones`
+  (8 apps paired, DEV-560).
+- What to do: a firmware install calls `installCheckedFirmware(token, await
+  waitFirmwareCheck(token))` instead of `waitFirmwareCheck` + `installFirmware`
+  (the Manager). Code that relied on a new spk dropping every token: nothing
+  in the consumers table does.
+
 ## Attest: every PoP method, and the challenge mode of attest.encedo.com (2026-12-20)
 
 Nothing breaks: a call that worked before works the same way.

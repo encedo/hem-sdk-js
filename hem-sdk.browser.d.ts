@@ -6,6 +6,31 @@ export declare class HemError extends Error {
 
 /** Decode a JWT payload without verifying it. Returns null on malformed input. */
 export declare function jwtParse(jwt: string): Record<string, any> | null;
+/** FW 1.4: `ctx.h` of a token for one message - base64 SHA-256 of the bytes that go into `msg` (a string is UTF-8). */
+export declare function messageHash(data: Uint8Array | string): Promise<string>;
+
+/**
+ * The `ctx` of a token: a text (1..64 bytes of UTF-8, 1..255 on firmware 1.4, not starting with '{' or '!'),
+ * or on firmware 1.4 an object that limits the token (DEV-540 / DEV-559). A token with `u` or `h` is not cached.
+ */
+export type TokenCtx = string | {
+  /** base64 SHA-256 of the one message the token may sign: messageHash(). */
+  h?: string;
+  /** A label: what the token is for. */
+  l?: string;
+  /** 1..65535 requests the token is good for. */
+  u?: number;
+  /** Phone login only: the longest lifetime, 60..43200 s. */
+  t?: number;
+  /** Phone login only: the confirmation the app asks for. */
+  uv?: 'bio' | 'pin';
+};
+
+/** The firmware the module runs, as HEM.firmware() reads it. */
+export interface FirmwareVersion { text: string; major: number; minor: number; patch: number; development: boolean }
+
+/** FW 1.4: what check_fw answers once the image passed - the challenge the broker approves. */
+export interface FirmwareChallenge { fws: string; newfws: string; epk: string; nonce: string; mac: string; genuine?: string; sig?: string; [key: string]: unknown }
 /** Six digits from SHA-256("encedo-pair-code" + reply): the code both screens of a pairing show. */
 export declare function pairingCode(reply: string): Promise<string>;
 
@@ -94,6 +119,9 @@ export declare class Broker {
 
   /** Image announced by hemCheckin() as `newfws` / `newuis`, as bytes. */
   download(kind: 'firmware' | 'dashboard', version: string, opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<Uint8Array>;
+
+  /** FW 1.4: the broker's approval of a firmware install. Throws `fw_device` (400), `fw_not_allowed` (403), `fw_unknown` (404). */
+  firmwareValidate(challenge: FirmwareChallenge): Promise<{ iss: string; response: string }>;
 
   domainPredefs(): Promise<{ prefix: string[] }>;
   /** true when `<prefix>.ence.do` is already registered (200); false on 404; other failures throw. */
@@ -270,24 +298,32 @@ export declare class HEM {
    * reboots, after `keyCacheTtl` or clearKeys() a call without the password throws
    * `auth_password_required`.
    * `remember: false` uses the password for this call alone; the next scope needs it again.
-   * A cached token answers for every scope it holds; `ctx` (1..64 bytes of UTF-8) is copied into the token.
+   * A cached token answers for every scope it holds; `ctx` is copied into the token. A typed password takes a cached
+   * token only of the current session key (spk). A token leaves the cache at its exp or when the device refuses it.
    * Against an `http://` base URL without `allowPlainHttpLogin`: `plain_http_login`, nothing sent.
+   * Firmware 1.4: a ctx object or over 64 bytes, and `usesForce` (on 1.3 they throw `fw_unsupported`); 409 with ctx.u
+   * is `uses_limit`.
    */
-  authorizePassword(password: string | null, scope: HemScope, opts?: { expSeconds?: number; remember?: boolean; ctx?: string | null } | null): Promise<string>;
+  authorizePassword(password: string | null, scope: HemScope, opts?: { expSeconds?: number; remember?: boolean; ctx?: TokenCtx | null; usesForce?: boolean } | null): Promise<string>;
 
   /**
    * Mobile push authorisation. Cancelling (`signal`) or timing out withdraws
    * the event from the broker; rejects with code `aborted`, `timeout` or `denied`.
    */
   authorizeRemote(scope: HemScope, opts?: PollOpts & {
-    /** 1..64 bytes of UTF-8 (with `require` added), copied into the token. The token lifetime is the phone's answer. */
-    ctx?: string | null;
+    /** Copied into the token. A text (with `require` / `ttl` added on firmware 1.3), or an object on 1.4 - where
+     *  `require` and `ttl` become its `uv` and `t` and a text its label `l`. The token lifetime is the phone's answer. */
+    ctx?: TokenCtx | null;
     /** What the app must ask of its user, sent as `uv=bio` / `uv=pin` in ctx. A request; the token's actx says what it did. */
     require?: { uv?: 'bio' | 'pin' } | null;
     /** 1..128 bytes of UTF-8 shown with the request on the phone. */
     note?: string | null;
     /** Seconds the token should live, 60..43200, sent as `ttl=<s>` in ctx: where the app's period choice starts (15 min without it). */
     ttl?: number | null;
+    /** Firmware 1.4: send uses_force with the authreply (64 tokens with ctx.u live: the oldest ends). */
+    usesForce?: boolean;
+    /** Firmware 1.4: a 409 to a token with ctx.u - resolve true to send the same approval again with uses_force; else `uses_limit`. */
+    onUsesLimit?: () => boolean | Promise<boolean>;
     /** Called when the phone approved less than was asked (values left out, a drive read-only); the token is still returned. */
     onNarrowed?: (narrowed: { asked: string[]; granted: string[]; missing: string[]; token: string }) => void;
     /** Less than was asked throws `scope_narrowed` (data: what onNarrowed gets) instead of returning the token. */
@@ -318,7 +354,7 @@ export declare class HEM {
    * Nothing is remembered for later calls. Against an `http://` base URL without
    * `allowPlainHttpLogin`: `plain_http_login`, nothing sent.
    */
-  authorizeMaster(mnemonic: string, scope: HemScope, opts?: { expSeconds?: number; legacy?: boolean; ctx?: string | null } | null): Promise<string>;
+  authorizeMaster(mnemonic: string, scope: HemScope, opts?: { expSeconds?: number; legacy?: boolean; ctx?: TokenCtx | null; usesForce?: boolean } | null): Promise<string>;
 
   /** Broker MAC data for the paired-authenticator calls; listExtAuth / deleteExtAuth do the round trip. */
   getExtAuthMac(token?: string | null): Promise<ExtAuthMac>;
@@ -431,10 +467,14 @@ export declare class HEM {
 
   deleteKey(token: string | null | undefined, kid: string): Promise<void>;
 
+  /** FW 1.4: the firmware the module runs, read once (getVersion() refreshes it); null when fwv holds no number. */
+  firmware(opts?: { refresh?: boolean }): Promise<FirmwareVersion | null>;
   /** No token needed; a valid one adds sd_csd / sd_cid on an initialised PPA. */
   getVersion(opts?: { timeoutMs?: number; signal?: AbortSignal; token?: string | null }): Promise<{
     hwv: string; fwv: string; fwk: string; fws: string; fwc?: string;
     blv?: string; blk?: string; bls?: string; blc?: string; uis?: string; sd_csd?: string; sd_cid?: string;
+    /** FW 1.4: true in an R&D build, absent in a release. */
+    development?: boolean;
   }>;
   getStatus(opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<Record<string, unknown>>;
   /** Scope: system:config, logger:get or auth:ext:pair. */
@@ -471,11 +511,14 @@ export declare class HEM {
     signal?: AbortSignal;
   }): Promise<void>;
   /** null while the device is still checking (it answers 201/202); true once it passed (200, no body); 406 thrown when it failed. Scope: system:upgrade or system:config. */
-  checkFirmware(token?: string | null, opts?: { signal?: AbortSignal }): Promise<true | null>;
-  /** Poll checkFirmware() until done. Rejects with `timeout`, `aborted`, or the device's 4xx. */
-  waitFirmwareCheck(token?: string | null, opts?: PollOpts): Promise<true>;
+  checkFirmware(token?: string | null, opts?: { signal?: AbortSignal }): Promise<true | FirmwareChallenge | null>;
+  /** Poll checkFirmware() until done: true (FW 1.3) or the challenge for the broker (1.4). Rejects with `timeout`, `aborted`, or the device's 4xx. */
+  waitFirmwareCheck(token?: string | null, opts?: PollOpts): Promise<true | FirmwareChallenge>;
   /** Scope: system:upgrade or system:config. */
-  installFirmware(token?: string | null): Promise<unknown>;
+  /** FW 1.3: GET install_fw. FW 1.4: POST with the broker's `approval`; without it `fw_approval_required`. */
+  installFirmware(token?: string | null, opts?: { approval?: { iss: string; response: string } | null }): Promise<unknown>;
+  /** Install what waitFirmwareCheck() passed: true at once (1.3), a challenge through the broker (1.4), within 60 s. */
+  installCheckedFirmware(token: string | null | undefined, check: true | FirmwareChallenge): Promise<unknown>;
   /** Sent as webroot.tar, the only name the device takes. */
   uploadUi(token: string | null | undefined, bytes: Uint8Array, opts?: {
     onProgress?: (loaded: number, total: number) => void;
@@ -607,7 +650,8 @@ export interface HemTokenClaims {
   iat: number;
   exp: number;
   jti: string;
-  ctx?: string;
+  /** What the client asked for and the user approved: a text, or on firmware 1.4 an object. */
+  ctx?: TokenCtx;
   /** The Origin header of the login request. */
   org?: string;
   /** Device uptime (s) when the login started. */
