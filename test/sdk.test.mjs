@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import nodeCrypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { HEM, Broker, Attest, HemError, REQUIRED_SCOPES, jwtParse, messageHash, pairingCode, verifyLog, verifyLoggerKey, generateMnemonic, entropyToMnemonic, mnemonicToEntropy, validateMnemonic, BIP39_WORDS, hpkeSendExport } from '../hem-sdk.js';
+import { HEM, Broker, Attest, HemError, REQUIRED_SCOPES, jwtParse, messageHash, parseSignLogEntry, pairingCode, verifyLog, verifyLoggerKey, generateMnemonic, entropyToMnemonic, mnemonicToEntropy, validateMnemonic, BIP39_WORDS, hpkeSendExport } from '../hem-sdk.js';
 
 const b64 = (bytes) => Buffer.from(bytes).toString('base64');
 const b64url = (bytes) => Buffer.from(bytes).toString('base64url');
@@ -156,6 +156,8 @@ async function handle(req, res) {
   if (path === '/dev/api/system/upgrade/install_fw' && state.fwChallenge) return json(res, 404);   // FW 1.4: GET is gone
   if (path === '/dev/api/system/upgrade/install_fw') return json(res, 200, { installing: true });
   if (path === '/dev/api/keymgmt/create' || path === '/dev/api/keymgmt/derive') {
+    if (body.attest && state.attestFails) return json(res, 200, { kid: 'NEW1', type: 'ATT,PKEY,ExDSA,' + body.type, label: body.label, created: 1, updated: 1, enabled: true, error: 'attestation failed' });
+    if (body.attest) return json(res, 200, { kid: 'NEW1', type: 'ATT,PKEY,ExDSA,' + body.type, label: body.label, created: 1, updated: 1, enabled: true, attestation: 'eyJ.att.sig' });
     const flags = ['ATT', 'PKEY', 'ExDSA', ...(body.policy ? ['DESCR_RO', 'APPROVAL', 'POL'] : String(body.mode ?? '').includes('DESCR_RO') ? ['DESCR_RO'] : [])];
     return json(res, 200, { kid: 'NEW1', type: [...flags, body.type].join(','), label: body.label, created: 1738454400, updated: 1738454400, enabled: true,
       ...(body.nbf ? { nbf: body.nbf } : {}), ...(body.exp ? { exp: body.exp } : {}), ...(body.policy ? { policy: body.policy } : {}),
@@ -190,6 +192,11 @@ async function handle(req, res) {
   }
   if (path === '/dev/api/crypto/exdsa/sign' || path === '/dev/api/crypto/pqc/mldsa/sign') return json(res, 200, { sign: b64([7, 7]) });
   if (path === '/dev/api/crypto/cipher/wrap') return json(res, 200, { wrapped: b64(new Uint8Array(40)) });
+  if (path === '/dev/api/crypto/cipher/unwrap') return json(res, 200, { unwrapped: b64(new Uint8Array(5)) });
+  if (path === '/dev/api/crypto/mac') {   // FW 1.4 (DEV-492): a tag, GMAC with its iv; or the verdict
+    if (body.mac) return json(res, 200, { verified: body.mac === b64(new Uint8Array(16).fill(7)) });
+    return json(res, 200, { mac: b64(new Uint8Array(16).fill(7)), ...(body.alg.endsWith('GMAC') ? { iv: b64(new Uint8Array(12).fill(1)) } : {}) });
+  }
   if (path === '/dev/api/crypto/hmac/hash') return json(res, 200, { mac: b64(new Uint8Array(32)) });
   if (path.startsWith('/dev/api/storage/unlock')) return json(res, 200);
   if (path === '/dev/api/crypto/pqc/xwing/encaps') return json(res, 200, { alg: 'X-Wing', ss: b64(new Uint8Array(32)), ct: b64(new Uint8Array(1120)) });
@@ -1290,7 +1297,7 @@ test('Attest.verify: the login context (auth block, DEV-511)', async () => {
 
   const pwd = await Attest.verify(await withAuth({ v: 1, iat: now - 4, age: 4, mth: 'pwd', org: 'https://op.example', tts: true }), state);
   assert.deepEqual(pwd.failed, []);
-  assert.deepEqual(pwd.auth, { method: 'pwd', iat: now - 4, age: 4, authTime: now - 4, org: 'https://op.example', actx: null, akid: null, trustedTime: true });
+  assert.deepEqual(pwd.auth, { method: 'pwd', iat: now - 4, age: 4, authTime: now - 4, org: 'https://op.example', actx: null, akid: null, trustedTime: true, ctx: null, exp: null, left: null });
 
   const actx = { v: 1, lock: 'bio+pin', uva: 12, aos: 'android', app: '2.0.34', hw: true, uvm: 'bio' };
   const ext = await Attest.verify(await withAuth({ v: 1, iat: now - 30, age: 25, mth: 'ext', akid: '00112233445566778899AABBCCDDEEFF', actx, org: 'https://op.example', tts: false }), state,
@@ -2351,4 +2358,155 @@ test('initialize: csr_key p-384 and the policies that close the upgrade paths ne
     await mk().initialize({ mnemonic: await generateMnemonic() }, 'user-password', { csr_key: 'p-384', policy: ['fw_upgrade_disabled'] });
     assert.equal(state.initCfg.csr_key, 'p-384');
   });
+});
+
+// ---- firmware 1.4: crypto, attestation, log ------------------------------------------
+
+test('crypto/mac (FW 1.4): CMAC and GMAC, the GMAC iv handed back for the verify; checked before the request; 1.3 refuses', async () => {
+  const kid = '00112233445566778899aabbccddeeff';
+  const sent = () => state.log.filter((e) => e.path === '/dev/api/crypto/mac').at(-1).body;
+  const bad = (e) => e instanceof HemError && e.code === 'invalid_arg';
+  await onFw14(async () => {
+    const hem = mk();
+    const token = await hem.authorizePassword('correct horse', `keymgmt:use:${kid}`);
+    const c = await hem.mac(token, kid, 'hello', 'AES256-CMAC');
+    assert.deepEqual(c, { mac: new Uint8Array(16).fill(7), iv: null });
+    assert.deepEqual(sent(), { kid, alg: 'AES256-CMAC', msg: b64(strBytes('hello')) });
+    const g = await hem.mac(token, kid, 'hello', 'AES128-GMAC', { pubkey: new Uint8Array(32), hkdfCtx: 'ctx-1' });
+    assert.equal(g.iv.length, 12);
+    assert.equal(sent().hkdf_ctx, b64(strBytes('ctx-1')));
+    assert.equal(await hem.macVerify(token, kid, 'hello', g.mac, 'AES128-GMAC', { iv: g.iv }), true);
+    assert.equal(sent().iv, b64(g.iv));
+    assert.equal(await hem.macVerify(token, kid, 'hello', new Uint8Array(16), 'AES256-CMAC'), false);
+    await assert.rejects(hem.mac(token, kid, 'x', 'AES256-ECB'), bad);
+    await assert.rejects(hem.mac(token, kid, new Uint8Array(2049), 'AES256-CMAC'), bad);
+    await assert.rejects(hem.macVerify(token, kid, 'x', g.mac, 'AES128-GMAC'), bad, 'GMAC verify needs the iv');
+    await assert.rejects(hem.macVerify(token, kid, 'x', g.mac, 'AES256-CMAC', { iv: g.iv }), bad, 'an iv is for GMAC');
+    await assert.rejects(hem.macVerify(token, kid, 'x', new Uint8Array(15), 'AES256-CMAC'), bad);
+    await assert.rejects(hem.mac(token, kid, 'x', 'AES256-CMAC', { pubkey: new Uint8Array(32), hkdfCtx: 'encedo-x' }), bad, 'the reserved prefix');
+  });
+  const hem13 = mk();
+  const t13 = await hem13.authorizePassword('correct horse', `keymgmt:use:${kid}`);
+  await assert.rejects(hem13.mac(t13, kid, 'x', 'AES256-CMAC'), (e) => e.code === 'fw_unsupported');
+  assert.deepEqual(REQUIRED_SCOPES.mac(kid), [`keymgmt:use:${kid}`]);
+});
+
+test('KMAC (FW 1.4): customization and len in hmacHash, customization in hmacVerify; refused with other algs and on 1.3', async () => {
+  const kid = '00112233445566778899aabbccddeeff';
+  const sent = (p) => state.log.filter((e) => e.path === `/dev/api/crypto/hmac/${p}`).at(-1).body;
+  const bad = (e) => e instanceof HemError && e.code === 'invalid_arg';
+  await onFw14(async () => {
+    const hem = mk();
+    const token = await hem.authorizePassword('correct horse', `keymgmt:use:${kid}`);
+    await hem.hmacHash(token, kid, 'm', { alg: 'KMAC256', customization: 'app', len: 32 });
+    assert.deepEqual(sent('hash'), { kid, msg: b64(strBytes('m')), alg: 'KMAC256', customization: b64(strBytes('app')), len: 32 });
+    await hem.hmacVerify(token, kid, 'm', new Uint8Array(32), { alg: 'KMAC128', customization: 'app' });
+    assert.equal(sent('verify').customization, b64(strBytes('app')));
+    await assert.rejects(hem.hmacHash(token, kid, 'm', { alg: 'SHA2-256', len: 32 }), bad, 'len is KMAC only');
+    await assert.rejects(hem.hmacHash(token, kid, 'm', { alg: 'KMAC128', len: 15 }), bad);
+    await assert.rejects(hem.hmacHash(token, kid, 'm', { alg: 'KMAC128', customization: new Uint8Array(129) }), bad);
+    await assert.rejects(hem.hmacVerify(token, kid, 'm', new Uint8Array(32), { alg: 'KMAC128', len: 32 }), bad, 'verify takes the length of mac');
+  });
+  const hem13 = mk();
+  const t13 = await hem13.authorizePassword('correct horse', `keymgmt:use:${kid}`);
+  await assert.rejects(hem13.hmacHash(t13, kid, 'm', { alg: 'KMAC256' }), (e) => e.code === 'fw_unsupported');
+});
+
+test('AES-KWP (FW 1.4): any length 1..2048 to wrap, at least 16 to unwrap, no iv; 1.3 refuses', async () => {
+  const kid = '00112233445566778899aabbccddeeff';
+  const bad = (e) => e instanceof HemError && e.code === 'invalid_arg';
+  await onFw14(async () => {
+    const hem = mk();
+    const token = await hem.authorizePassword('correct horse', `keymgmt:use:${kid}`);
+    await hem.cipherWrap(token, kid, new Uint8Array(5), { alg: 'AES256-KWP' });
+    assert.equal(state.log.filter((e) => e.path === '/dev/api/crypto/cipher/wrap').at(-1).body.alg, 'AES256-KWP');
+    assert.equal((await hem.cipherUnwrap(token, kid, new Uint8Array(16), { alg: 'AES256-KWP' })).length, 5, 'the original length');
+    await assert.rejects(hem.cipherWrap(token, kid, new Uint8Array(5), { alg: 'AES256-KWP', iv: new Uint8Array(8) }), bad, 'no iv');
+    await assert.rejects(hem.cipherUnwrap(token, kid, new Uint8Array(15), { alg: 'AES128-KWP' }), bad);
+  });
+  const hem13 = mk();
+  const t13 = await hem13.authorizePassword('correct horse', `keymgmt:use:${kid}`);
+  await assert.rejects(hem13.cipherWrap(t13, kid, new Uint8Array(5), { alg: 'AES256-KWP' }), (e) => e.code === 'fw_unsupported');
+});
+
+test('attestation scope (FW 1.4): prepare and attest send it; checked whole; a token limited by it verifies without the blocks it leaves out', async () => {
+  const kid = '00112233445566778899aabbccddeeff';
+  const bad = (e) => e instanceof HemError && e.code === 'invalid_arg';
+  await onFw14(async () => {
+    const { request } = await Attest.prepare({ aud: 'bank', kid, scope: ['key', 'assurance', 'auth'] });
+    assert.deepEqual(request.scope, ['key', 'assurance', 'auth']);
+    const hem = mk();
+    const token = await hem.authorizePassword('correct horse', `keymgmt:use:${kid}`);
+    await hem.attest(token, request);
+    assert.deepEqual(state.log.filter((e) => e.path === '/dev/api/system/config/attestation').at(-1).body.scope, ['key', 'assurance', 'auth']);
+    for (const [scope, k] of [[['key'], null], [['metadata'], null], [['device', 'assurance'], kid], [[], kid], [['host', 'host'], kid], [['nope'], kid]]) {
+      await assert.rejects(hem.attest(token, { ...request, kid: k, scope }), bad, JSON.stringify(scope));
+    }
+  });
+  const hem13 = mk();
+  const t13 = await hem13.authorizePassword('correct horse', 'keymgmt:list');
+  const { request: r13 } = await Attest.prepare({ aud: 'bank', scope: ['device'] });
+  await assert.rejects(hem13.attest(t13, r13), (e) => e.code === 'fw_unsupported');
+
+  // the token: scope names its blocks; the device block only with device (whole) or assurance (alone)
+  const { state: st } = await Attest.prepare({ aud: 'bank' });
+  const now = Math.floor(Date.now() / 1000);
+  const tok = (tamper) => deviceToken({ state: st, iat: now, tamper }).then((t) => t.jwt);
+  const hostOnly = await Attest.verify(await tok((b) => { delete b.device; b.scope = ['host']; b.host = { hostname: 'ann.ence.do', allow_bridge: false }; }), st);
+  assert.deepEqual(hostOnly.failed, []);
+  assert.deepEqual(hostOnly.scope, ['host']);
+  const assurance = await Attest.verify(await tok((b) => { b.device = { assurance: 'hard' }; b.scope = ['assurance']; }), st);
+  assert.deepEqual(assurance.failed, []);
+  const noDevice = await Attest.verify(await tok((b) => { delete b.device; b.scope = ['device']; }), st);
+  assert.ok(noDevice.failed.includes('device'), 'device named but absent');
+  const noHost = await Attest.verify(await tok((b) => { b.scope = ['device', 'host']; }), st);
+  assert.ok(noHost.failed.includes('scope'), 'host named but absent');
+  const auth = await Attest.verify(await tok((b) => { b.auth = { v: 1, iat: now - 2, age: 2, mth: 'pwd', tts: true, ctx: { l: 'pay', u: 1 }, exp: now + 60, left: 0 }; }), st);
+  assert.deepEqual(auth.failed, []);
+  assert.deepEqual([auth.auth.ctx, auth.auth.exp, auth.auth.left], [{ l: 'pay', u: 1 }, now + 60, 0]);
+  const badAuth = await Attest.verify(await tok((b) => { b.auth = { v: 1, iat: now, age: 0, mth: 'pwd', tts: true, left: -1 }; }), st);
+  assert.ok(badAuth.failed.includes('auth'));
+});
+
+test('create / derive with attest and derive with kem (FW 1.4): sent as the device takes them; the attestation or why there is none', async () => {
+  const kid = '00112233445566778899aabbccddeeff', kemKid = 'ffeeddccbbaa99887766554433221100';
+  const bad = (e) => e instanceof HemError && e.code === 'invalid_arg';
+  const nonce = new Uint8Array(32).fill(3);
+  await onFw14(async () => {
+    const hem = mk();
+    const token = await hem.authorizePassword('correct horse', ['keymgmt:gen', 'keymgmt:derive', `keymgmt:use:${kemKid}`]);
+    const key = await hem.createKeyPair(token, 'k', 'ED25519', { attest: { nonce, aud: 'bank', scope: ['key'], popArgs: {} } });
+    assert.equal(key.attestation, 'eyJ.att.sig');
+    assert.deepEqual(state.log.filter((e) => e.path === '/dev/api/keymgmt/create').at(-1).body.attest, { nonce: b64(nonce), aud: 'bank', scope: ['key'], pop_args: {} });
+    state.attestFails = true;
+    try {
+      const k2 = await hem.createKeyPair(token, 'k', 'ED25519', { attest: { nonce, aud: 'bank' } });
+      assert.deepEqual([k2.attestation, k2.attestationError], [null, 'attestation failed'], 'stored, without a token');
+    } finally { state.attestFails = false; }
+    await assert.rejects(hem.createKeyPair(token, 'k', 'ED25519', { attest: { nonce: new Uint8Array(8), aud: 'bank' } }), bad);
+
+    await hem.deriveKey(token, 'h', 'AES256', kid, { extKid: kid, kem: { kid: kemKid, ct: new Uint8Array(1088) } });
+    assert.deepEqual(state.log.filter((e) => e.path === '/dev/api/keymgmt/derive').at(-1).body.kem, { kid: kemKid, ct: b64(new Uint8Array(1088)) });
+    await assert.rejects(hem.deriveKey(token, 'h', 'AES256', kid, { extKid: kid, kem: { kid: kemKid, ct: new Uint8Array(1000) } }), bad);
+  });
+  assert.deepEqual(REQUIRED_SCOPES.deriveKey('h', 'AES256', kid, { kem: { kid: kemKid } }), [['keymgmt:derive', `keymgmt:use:${kemKid}`], ['keymgmt:gen', `keymgmt:use:${kemKid}`]], 'one token holding both');
+  assert.deepEqual(REQUIRED_SCOPES.deriveKey('h', 'AES256', kid, {}), ['keymgmt:derive', 'keymgmt:gen']);
+  const hem13 = mk();
+  const t13 = await hem13.authorizePassword('correct horse', 'keymgmt:gen');
+  await assert.rejects(hem13.createKeyPair(t13, 'k', 'ED25519', { attest: { nonce, aud: 'bank' } }), (e) => e.code === 'fw_unsupported');
+});
+
+test('parseSignLogEntry (FW 1.4, DEV-551): the KID, the digest and the ctx of a signature entry; a 1.3 entry is the KID alone', () => {
+  const kid = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
+  const digest = nodeCrypto.createHash('sha256').update('invoice 7').digest();
+  const ctx = Buffer.from('{"h":"x","l":"invoice 7","u":1}');
+  const entry = Buffer.concat([kid, Buffer.from([1, 32]), digest, Buffer.from([ctx.length]), ctx, Buffer.from([9, 9])]);
+  const r = parseSignLogEntry(Buffer.from(entry).toString('base64url'));
+  assert.equal(r.kid, '00112233445566778899aabbccddeeff');
+  assert.deepEqual(Buffer.from(r.digest), digest);
+  assert.deepEqual(r.ctx, { h: 'x', l: 'invoice 7', u: 1 }, 'later fields ignored');
+  const text = parseSignLogEntry(new Uint8Array(Buffer.concat([kid, Buffer.from([1, 0, 4]), Buffer.from('oidc')])));
+  assert.deepEqual([text.digest, text.ctx], [null, 'oidc']);
+  assert.deepEqual(parseSignLogEntry(new Uint8Array(kid)), { kid: '00112233445566778899aabbccddeeff', version: null, digest: null, ctx: null });
+  assert.equal(parseSignLogEntry(new Uint8Array(4)), null);
 });

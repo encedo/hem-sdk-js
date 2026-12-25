@@ -54,6 +54,8 @@ export interface LogVerification {
 
 /** Verify an audit-log file (format v2) against the device log key (`key` from getLoggerKey(), base64 or bytes). */
 export declare function verifyLog(deviceKey: string | Uint8Array, logText: string): Promise<LogVerification>;
+/** FW 1.4 (DEV-551): the data of a signature entry (exdsa/sign, pqc/mldsa/sign) - KID, digest of the message, the token's ctx. */
+export declare function parseSignLogEntry(data: Uint8Array | string): { kid: string; version: number | null; digest: Uint8Array | null; ctx: TokenCtx | null } | null;
 
 /**
  * Verify that the device signed getLoggerKey()'s nonce (the label `encedo-logger-key:v1:` + the nonce,
@@ -155,6 +157,10 @@ export interface HemKey {
   der: Uint8Array | null;
   /** FW 1.4: false for a disabled key; true on 1.3. */
   enabled: boolean;
+  /** FW 1.4: the attestation JWT of a key made with `attest`; null otherwise. */
+  attestation: string | null;
+  /** FW 1.4: the key is stored, but its attestation could not be made (why). */
+  attestationError: string | null;
   /** FW 1.4: usable from (unix seconds), when set. */
   nbf: number | null;
   /** FW 1.4: usable until; after it only decryption and verification. */
@@ -230,8 +236,8 @@ export interface HemHkdfOpts extends HemPeerKeyOpts {
 }
 
 export interface HemWrapOpts extends HemHkdfOpts {
-  /** KEK size, default AES256. */
-  alg?: 'AES128' | 'AES192' | 'AES256';
+  /** KEK size, default AES256 (RFC 3394). FW 1.4: the -KWP ones (RFC 5649, any length 1..2048, no iv). */
+  alg?: 'AES128' | 'AES192' | 'AES256' | 'AES128-KWP' | 'AES192-KWP' | 'AES256-KWP';
   /** 8 bytes; default the RFC 3394 IV. */
   iv?: Uint8Array | null;
 }
@@ -423,12 +429,18 @@ export declare class HEM {
   /** Generate a key inside the HEM. Scope: keymgmt:gen. Label 1..64 ASCII, descr up to 128 bytes (255 on FW 1.4).
    *  FW 1.4: nbf / exp, and `policy` - signs only with an approval on one of these phones; only a key that just signs;
    *  the list cannot change, give two or more. On 1.3 these and DESCR_RO throw `fw_unsupported`. */
-  createKeyPair(token: string | null | undefined, label: string, type: string, opts?: HemKeyLimits & { descr?: Uint8Array | string | null; mode?: HemKeyMode | null; returnPubkey?: boolean; policy?: { approvers: string[] } | null }): Promise<HemKey>;
+  createKeyPair(token: string | null | undefined, label: string, type: string, opts?: HemKeyLimits & { descr?: Uint8Array | string | null; mode?: HemKeyMode | null; returnPubkey?: boolean; policy?: { approvers: string[] } | null;
+    /** FW 1.4 (DEV-536): attest the new key in the same call; the answer's `attestation` or `attestationError`. */
+    attest?: Omit<AttestRequest, 'kid'> | null }): Promise<HemKey>;
   /** Store a public key (exact size for the type). Scope: keymgmt:imp. */
   importPublicKey(token: string | null | undefined, label: string, type: string, pubkey: Uint8Array, opts?: HemKeyLimits & { descr?: Uint8Array | string | null; mode?: HemKeyMode | null }): Promise<{ kid: string }>;
   /** Derive from ECDH with a peer (extKid / pubkey) or, with no peer, from an HMAC parent `kid`. Scope: keymgmt:derive or keymgmt:gen. */
   deriveKey(token: string | null | undefined, label: string, type: string, kid: string, opts?: HemPeerKeyOpts & HemKeyLimits & {
     hkdfSalt?: Uint8Array | string | null; descr?: Uint8Array | string | null; mode?: HemKeyMode | null; returnPubkey?: boolean;
+    /** FW 1.4: as createKeyPair; the token also has the block `op` (where the key comes from). */
+    attest?: Omit<AttestRequest, 'kid'> | null;
+    /** FW 1.4 (DEV-538): hybrid ECDH + ML-KEM-768; the token also holds keymgmt:use:<kem.kid>. */
+    kem?: { kid: string; ct: Uint8Array } | null;
   }): Promise<HemKey>;
   /** Change the label, the description, and on FW 1.4 enabled: label null = kept; descr not given = kept, null / '' = removed.
    *  The older form (label, descr) works as before. Scope: keymgmt:upd. */
@@ -457,9 +469,17 @@ export declare class HEM {
   }): Promise<Uint8Array[]>;
 
   /** `alg` is required with a peer (extKid / pubkey). */
-  hmacHash(token: string | null | undefined, kid: string, data: Uint8Array | string, opts?: HemPeerKeyOpts & { alg?: string | null } | null): Promise<Uint8Array>;
+  hmacHash(token: string | null | undefined, kid: string, data: Uint8Array | string, opts?: HemPeerKeyOpts & { alg?: string | null;
+    /** FW 1.4, alg KMAC128 / KMAC256: 1..128 bytes. */ customization?: Uint8Array | string | null;
+    /** FW 1.4, KMAC: 16..64 bytes of output. */ len?: number | null } | null): Promise<Uint8Array>;
   /** The device's `verified`: false for a wrong MAC. Other errors throw. */
-  hmacVerify(token: string | null | undefined, kid: string, data: Uint8Array | string, mac: Uint8Array, opts?: HemPeerKeyOpts & { alg?: string | null } | null): Promise<boolean>;
+  hmacVerify(token: string | null | undefined, kid: string, data: Uint8Array | string, mac: Uint8Array, opts?: HemPeerKeyOpts & { alg?: string | null; customization?: Uint8Array | string | null } | null): Promise<boolean>;
+  /** FW 1.4 (DEV-492): AES-CMAC / AES-GMAC with a stored AES key or an ECDH peer; GMAC returns its iv. Scope: keymgmt:use:<kid>. */
+  mac(token: string | null | undefined, kid: string, data: Uint8Array | string, alg: 'AES128-CMAC' | 'AES192-CMAC' | 'AES256-CMAC' | 'AES128-GMAC' | 'AES192-GMAC' | 'AES256-GMAC',
+    opts?: HemPeerKeyOpts & HemHkdfOpts): Promise<{ mac: Uint8Array; iv: Uint8Array | null }>;
+  /** FW 1.4: verify a CMAC / GMAC tag (16 bytes); a GMAC needs the iv mac() returned. */
+  macVerify(token: string | null | undefined, kid: string, data: Uint8Array | string, tag: Uint8Array, alg: string,
+    opts?: HemPeerKeyOpts & HemHkdfOpts & { iv?: Uint8Array | null }): Promise<boolean>;
   /** 'AES128-CBC' ... 'AES256-GCM', 'CHACHA20-POLY1305'. */
   cipherEncrypt(token: string | null | undefined, kid: string, data: Uint8Array | string, alg: string, opts?: HemCipherOpts): Promise<HemCipherResult>;
   cipherDecrypt(token: string | null | undefined, kid: string, ciphertext: Uint8Array, alg: string, opts?: HemCipherOpts): Promise<Uint8Array>;
@@ -599,7 +619,12 @@ export interface AttestRequest {
   includeMetadata?: boolean;
   /** {} = signature PoP; verifierEphPub = ECDH-MAC; ciphertext = ML-KEM MAC; enc = HPKE export. */
   popArgs?: { verifierEphPub?: Uint8Array; ciphertext?: Uint8Array; enc?: Uint8Array };
+  /** FW 1.4 (DEV-542): only these blocks in the token; key / metadata need kid, assurance not with device. */
+  scope?: AttestScope[];
 }
+
+/** A block an attestation can be limited to (FW 1.4). */
+export type AttestScope = 'key' | 'assurance' | 'device' | 'auth' | 'metadata' | 'host';
 
 /** A key type a PoP method takes: 'ecdh' NIST / secp256k1 / X25519 / X448, 'kem' ML-KEM, 'hpke' the HPKE-mode types. */
 export type AttestEcdhType = 'SECP256R1' | 'SECP384R1' | 'SECP521R1' | 'SECP256K1' | 'CURVE25519' | 'CURVE448';
@@ -644,6 +669,8 @@ export interface AttestVerification {
   pop: { method: 'signature' | 'mac' | 'export' | null; result: 'ok' | 'fail' | 'unsupported' | 'none' };
   /** The login context of the token behind the request (FW 1.3, DEV-511); null without one. */
   auth: AttestAuth | null;
+  /** FW 1.4: the blocks the token was limited to (its `scope` claim); null for a token of everything. */
+  scope: AttestScope[] | null;
 }
 
 /** The `auth` block of an attestation, read out: how the token was obtained, signed by the device. */
@@ -664,6 +691,12 @@ export interface AttestAuth {
   akid: string | null;
   /** trusted_ts on and the RTC set: iat / authTime come from a trusted clock. */
   trustedTime: boolean;
+  /** FW 1.4: the token's ctx as it was asked for (ext: as the app approved it). */
+  ctx: TokenCtx | null;
+  /** FW 1.4: the end of the token (ctx.t is only its limit). */
+  exp: number | null;
+  /** FW 1.4, a token with ctx.u: the uses left after this request. */
+  left: number | null;
 }
 
 /** Claims of a device access token (jwtParse()); org / upt / v / actx since FW 1.3 (DEV-511). */
@@ -722,7 +755,7 @@ export declare class Attest {
   readonly url: string;
   /** A challenge checked here: `request` for hem.attest(), `state` for verify(). PoP 'sig' (type from the token), 'ecdh' (type),
    *  'kem' / 'hpke' (type and pubkey, as the HEM gives it). X448 / ML-KEM missing from the runtime: HemError 'unsupported' - use challenge(). */
-  static prepare(args: { aud: string; kid?: string | null; includeMetadata?: boolean; pop?: AttestPopMethod | null;
+  static prepare(args: { aud: string; kid?: string | null; includeMetadata?: boolean; pop?: AttestPopMethod | null; scope?: AttestScope[] | null;
     type?: AttestEcdhType | AttestKemType | AttestHpkeType | null; pubkey?: Uint8Array | null;
     /** The older name of type. */ curve?: AttestEcdhType | null }): Promise<{ request: AttestRequest; state: AttestState }>;
   /** Level 1. PoP checked here: signatures of P-256/384/521, secp256k1, Ed25519, Ed448 and ML-DSA; ECDH-MAC of P-256/384/521, secp256k1,

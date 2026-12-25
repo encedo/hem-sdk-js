@@ -1000,6 +1000,37 @@ const LOG_EVENTS_LOST = '33';     // LOGGER_EVENTS_LOST: data = u32 LE count of 
  *          (1-based line of the file) and `reason` name the first failure:
  *          'format', 'cut_front', 'no_header', 'header', 'rotate', 'signature'.
  */
+/**
+ * The data of a signature entry in the audit log, firmware 1.4 (DEV-551):
+ * exdsa/sign (type 0x20) and pqc/mldsa/sign (0x29), OK and FAILED. The KID,
+ * the digest of the message (SHA-256 of msg; for alg ECDSA and ML-DSA-mu the
+ * value as sent) and the ctx of the token - an object as JSON with its keys in
+ * order. Bytes after the ctx are ignored: later firmware may add fields. A 1.3
+ * entry (the KID alone) gives digest and ctx null.
+ *
+ * @param {Uint8Array|string} data  The entry's data field: bytes, or base64 / base64url as in the log line
+ * @returns {{kid: string, version: number|null, digest: Uint8Array|null, ctx: string|object|null}|null}
+ *   null when it is shorter than a KID
+ */
+function parseSignLogEntry(data) {
+  const b = typeof data === 'string' ? fromB64(data) : data;
+  if (!(b instanceof Uint8Array) || b.length < 16) return null;
+  const kid = toHex(b.subarray(0, 16));
+  if (b.length < 18 || b[16] !== 1) return { kid, version: b.length > 16 ? b[16] : null, digest: null, ctx: null };
+  const d = b[17];
+  const digest = d && b.length >= 18 + d ? b.slice(18, 18 + d) : null;
+  let ctx = null;
+  const at = 18 + d;
+  if (b.length > at) {
+    const c = b[at];
+    if (c && b.length >= at + 1 + c) {
+      const text = new TextDecoder().decode(b.subarray(at + 1, at + 1 + c));
+      try { ctx = text.startsWith('{') ? JSON.parse(text) : text; } catch { ctx = text; }
+    }
+  }
+  return { kid, version: 1, digest, ctx };
+}
+
 async function verifyLog(deviceKey, logText) {
   const report = { ok: false, lines: 0, headers: 0, rotations: 0, lost: 0, gaps: [] };
   const fail = (line, reason) => ({ ...report, line, reason });
@@ -1110,6 +1141,48 @@ const LIMITS = Object.freeze({
 });
 const HKDF_RESERVED = strToBytes(LIMITS.hkdfReserved);
 
+// Firmware 1.4 algorithms (DEV-487 / 492 / 497)
+const MAC_ALGS = ['AES128-CMAC', 'AES192-CMAC', 'AES256-CMAC', 'AES128-GMAC', 'AES192-GMAC', 'AES256-GMAC'];
+const KMAC_ALGS = ['KMAC128', 'KMAC256'];
+const KWP_ALGS = ['AES128-KWP', 'AES192-KWP', 'AES256-KWP'];
+/** What an attestation may be limited to (FW 1.4, DEV-542): the blocks of the token. */
+const ATTEST_SCOPES = ['key', 'assurance', 'device', 'auth', 'metadata', 'host'];
+
+/** `scope` of an attestation request: 1..8 of ATTEST_SCOPES, each once; key and metadata need a kid, assurance is not with device. */
+function checkAttestScope(op, scope, kid) {
+  if (scope === null || scope === undefined) return null;
+  const bad = (what) => new HemError(`${op}: ${what}`, { code: 'invalid_arg' });
+  if (!Array.isArray(scope) || scope.length < 1 || scope.length > 8 || new Set(scope).size !== scope.length || !scope.every((x) => ATTEST_SCOPES.includes(x))) {
+    throw bad(`scope is 1..8 of ${ATTEST_SCOPES.join(', ')}, each once`);
+  }
+  if (!kid && (scope.includes('key') || scope.includes('metadata'))) throw bad('scope key and metadata need a kid');
+  if (scope.includes('assurance') && scope.includes('device')) throw bad('scope assurance is the device block with the assurance alone: not together with device');
+  return [...scope];
+}
+
+/** The attest block of a create / derive request (FW 1.4, DEV-536): what attest() sends, for the key being made. */
+function attestBlock(op, req) {
+  if (!req) return null;
+  const { nonce, aud, scope = null, includeMetadata = false, popArgs = null } = req;
+  if (!(nonce instanceof Uint8Array) || nonce.length < 32 || nonce.length > 64) throw new HemError(`${op}: attest.nonce is 32..64 bytes`, { code: 'invalid_arg' });
+  if (typeof aud !== 'string' || !aud) throw new HemError(`${op}: attest.aud is the verifier, 1..64 printable ASCII`, { code: 'invalid_arg' });
+  const block = { nonce: toB64(nonce), aud };
+  const sc = checkAttestScope(op, scope, true);
+  if (sc) block.scope = sc;
+  if (includeMetadata) block.include_metadata = true;
+  if (popArgs) block.pop_args = popArgsBody(popArgs);
+  return block;
+}
+
+/** pop_args of an attestation: {} = signature; { verifierEphPub } = ECDH-MAC; { ciphertext } = KEM-MAC; { enc } = HPKE export. */
+function popArgsBody(popArgs) {
+  const pop = {};
+  if (popArgs.verifierEphPub) pop.verifier_eph_pub = toB64(popArgs.verifierEphPub);
+  if (popArgs.ciphertext) pop.ciphertext = toB64(popArgs.ciphertext);
+  if (popArgs.enc) pop.enc = toB64(popArgs.enc);
+  return pop;
+}
+
 const KID_RE = /^[0-9a-fA-F]{32}$/;
 
 /**
@@ -1193,6 +1266,28 @@ function applyHkdf(body, opts, op) {
   }
 }
 
+/** The body of crypto/mac (FW 1.4): kid, alg, msg, a peer and its HKDF fields. */
+function macBody(op, kid, data, alg, opts) {
+  if (!MAC_ALGS.includes(alg)) throw new HemError(`${op}: alg is one of ${MAC_ALGS.join(', ')}`, { code: 'invalid_arg' });
+  const bytes = checkLen(op, 'data', asBytes(data), LIMITS.cryptoMsg);
+  const body = { kid, alg, msg: toB64(bytes) };
+  applyPeerKey(body, opts, op);
+  applyHkdf(body, opts, op);
+  return body;
+}
+
+/** FW 1.4: customization / len of a KMAC request; refused with any other alg. Returns whether it is KMAC. */
+function applyKmac(op, body, alg, { customization = null, len = null }) {
+  const kmac = KMAC_ALGS.includes(alg);
+  if (!kmac && (customization !== null || len !== null)) throw new HemError(`${op}: customization and len are for KMAC128 / KMAC256`, { code: 'invalid_arg' });
+  if (customization !== null) body.customization = toB64(checkLen(op, 'customization', asBytes(customization), LIMITS.hkdfField));
+  if (len !== null) {
+    if (!(Number.isInteger(len) && len >= 16 && len <= 64)) throw new HemError(`${op}: len is 16..64 bytes`, { code: 'invalid_arg' });
+    body.len = len;
+  }
+  return kmac;
+}
+
 /** Bytes as given, or a string as UTF-8. */
 function asBytes(v) {
   return v instanceof Uint8Array ? v : strToBytes(String(v));
@@ -1242,6 +1337,8 @@ const b64OrNull = (v) => (typeof v === 'string' && v ? fromB64(v) : null);
  * @property {number|null} exp       FW 1.4: usable until - after it only decryption and verification
  * @property {{approvers: string[]}|null} policy  FW 1.4: signs only with the approval of one of these apps
  *   (create and get answer it; flags then hold 'APPROVAL', 'POL' and 'DESCR_RO')
+ * @property {string|null} attestation  FW 1.4: the attestation JWT of a key made with `attest` (create, derive)
+ * @property {string|null} attestationError  FW 1.4: the key is stored but its attestation could not be made
  */
 
 /**
@@ -1265,6 +1362,8 @@ function keyEntry(e) {
     nbf: e.nbf ?? null,
     exp: e.exp ?? null,
     policy: Array.isArray(e.policy?.approvers) ? { approvers: [...e.policy.approvers] } : null,
+    attestation: typeof e.attestation === 'string' ? e.attestation : null,   // FW 1.4: create / derive with attest
+    attestationError: e.attestation === undefined && typeof e.error === 'string' ? e.error : null,   // stored, but no token made
   };
 }
 
@@ -1537,7 +1636,10 @@ const REQUIRED_SCOPES = Object.freeze({
   registerExtAuth: ['system:config'],
   createKeyPair: ['keymgmt:gen'],
   importPublicKey: ['keymgmt:imp'],
-  deriveKey: ['keymgmt:derive', 'keymgmt:gen'],
+  // FW 1.4: with `kem` the token also holds keymgmt:use of the ML-KEM key (DEV-538)
+  deriveKey: (label, type, kid, opts) => (opts?.kem?.kid
+    ? [['keymgmt:derive', USE(opts.kem.kid)], ['keymgmt:gen', USE(opts.kem.kid)]]
+    : ['keymgmt:derive', 'keymgmt:gen']),
   updateKey: ['keymgmt:upd'],
   getKeyPublicInfo: (kid) => ['keymgmt:get', 'keymgmt:gen', USE(kid)],
   listKeys: ['keymgmt:list'],
@@ -1551,6 +1653,8 @@ const REQUIRED_SCOPES = Object.freeze({
   ecdhHkdf: (kid) => [USE(kid)],
   hmacHash: (kid) => [USE(kid)],
   hmacVerify: (kid) => [USE(kid)],
+  mac: (kid) => [USE(kid)],           // FW 1.4 (DEV-492)
+  macVerify: (kid) => [USE(kid)],
   cipherEncrypt: (kid) => [USE(kid)],
   cipherDecrypt: (kid) => [USE(kid)],
   cipherWrap: (kid) => [USE(kid)],
@@ -1593,10 +1697,6 @@ function scopesFor(name, args) {
   const entry = REQUIRED_SCOPES[name];
   return typeof entry === 'function' ? entry(...args) : entry;
 }
-
-// DEV-535: a token is good for one device boot. Before a cached one is used the
-// boot is checked at most this often: the spk of a login challenge (GET
-// /api/auth/token) - a new one is a new boot.
 
 class HEM {
   #baseUrl;
@@ -2151,22 +2251,22 @@ class HEM {
    * @param {boolean} [request.includeMetadata]  The key's label and description too
    * @param {object} [request.popArgs]  {} = signature; { verifierEphPub } = ECDH-MAC;
    *   { ciphertext } = ML-KEM MAC; { enc } = HPKE export (all bytes)
+   * @param {string[]} [request.scope]  Firmware 1.4 (DEV-542): only these blocks go into the
+   *   token - 'key' (needs kid), 'assurance' (the device's assurance alone) or 'device',
+   *   'auth', 'metadata' (needs kid), 'host' (hostname, bridge, and over HTTPS the
+   *   certificate's names and SPKI hash). Absent: the token as on 1.3.
    * @returns {Promise<string>}  The JWT
    */
-  async attest(token, { nonce, aud, kid = null, includeMetadata = false, popArgs = null } = {}) {
+  async attest(token, { nonce, aud, kid = null, includeMetadata = false, popArgs = null, scope = null } = {}) {
     if (!(nonce instanceof Uint8Array) || nonce.length < 32 || nonce.length > 64) {
       throw new HemError('attest: nonce is 32..64 bytes', { code: 'invalid_arg' });
     }
     const body = { nonce: toB64(nonce), aud };
     if (kid) body.kid = kid;
     if (includeMetadata) body.include_metadata = true;
-    if (popArgs) {
-      const pop = {};
-      if (popArgs.verifierEphPub) pop.verifier_eph_pub = toB64(popArgs.verifierEphPub);
-      if (popArgs.ciphertext) pop.ciphertext = toB64(popArgs.ciphertext);
-      if (popArgs.enc) pop.enc = toB64(popArgs.enc);
-      body.pop_args = pop;
-    }
+    if (popArgs) body.pop_args = popArgsBody(popArgs);
+    const sc = checkAttestScope('attest', scope, kid);
+    if (sc) { body.scope = sc; await this.#needs('1.4.0', 'An attestation scope'); }
     const ret = await this.#req('POST', `${this.#baseUrl}/api/system/config/attestation`, body, token);
     if (typeof ret?.attestation !== 'string') throw new HemError('No attestation in the answer', { code: 'attest_error' });
     return ret.attestation;
@@ -2649,10 +2749,13 @@ class HEM {
    *   of one of these paired apps (their kid, 1..8), for one message (DEV-489). Only a key that just
    *   signs. **The list cannot be changed**: when none of these apps stays paired the key never signs
    *   again - give it two or more. The module adds DESCR_RO.
+   * @param {object} [opts.attest]  Firmware 1.4 (DEV-536): the attestation of the new key in the same
+   *   call - as Attest.prepare()'s request without kid: { nonce, aud, scope, includeMetadata, popArgs }.
+   *   Needs only keymgmt:gen. The answer's `attestation` (or `attestationError`: the key is stored anyway)
    * @returns {Promise<KeyEntry>}  The key as stored; `pubkey` only when asked for
-   * @throws {HemError} `fw_unsupported` for DESCR_RO, nbf, exp or policy on firmware 1.3
+   * @throws {HemError} `fw_unsupported` for DESCR_RO, nbf, exp, policy or attest on firmware 1.3
    */
-  async createKeyPair(token, label, type, { descr = null, mode = null, returnPubkey = false, nbf = null, exp = null, policy = null } = {}) {
+  async createKeyPair(token, label, type, { descr = null, mode = null, returnPubkey = false, nbf = null, exp = null, policy = null, attest = null } = {}) {
     token = await this.#auto(token, 'createKeyPair');   // DEV-535: none passed - the SDK picks it
     const m = checkMode(type, mode);
     const body = { type, label };
@@ -2660,7 +2763,9 @@ class HEM {
     if (m.mode) body.mode = m.mode;
     if (returnPubkey) body.return_pubkey = true;
     const limits = applyKeyLimits('createKeyPair', body, { nbf, exp, policy }, { allowPolicy: true, type, mode: m.mode });
-    if (m.v14 || limits) await this.#needs('1.4.0', 'A read-only description, a validity period or a policy');
+    const att = attestBlock('createKeyPair', attest);
+    if (att) body.attest = att;
+    if (m.v14 || limits || att) await this.#needs('1.4.0', 'A read-only description, a validity period, a policy or an attestation');
     return keyEntry(await this.#req('POST', `${this.#baseUrl}/api/keymgmt/create`, body, token));
   }
 
@@ -2721,10 +2826,16 @@ class HEM {
    * @param {boolean} [opts.returnPubkey=false]
    * @param {number} [opts.nbf]  Firmware 1.4: as createKeyPair (no policy here)
    * @param {number} [opts.exp]  Firmware 1.4: as createKeyPair
+   * @param {object} [opts.attest]  Firmware 1.4: as createKeyPair; the token also has the block `op`
+   *   (parent, peer, salt, info, kem) - where the key comes from
+   * @param {{kid: string, ct: Uint8Array}} [opts.kem]  Firmware 1.4 (DEV-538): hybrid ECDH + ML-KEM-768 -
+   *   the IKM is the ECDH secret followed by what the stored ML-KEM-768 key `kid` decapsulates from
+   *   `ct` (1088 bytes). The token also needs keymgmt:use:<kem.kid>
    * @returns {Promise<KeyEntry>}
    */
-  async deriveKey(token, label, type, kid, { extKid = null, pubkey = null, hkdfSalt = null, descr = null, mode = null, returnPubkey = false, nbf = null, exp = null, policy = null } = {}) {
-    token = await this.#auto(token, 'deriveKey');   // DEV-535: none passed - the SDK picks it
+  async deriveKey(token, label, type, kid, opts = {}) {
+    const { extKid = null, pubkey = null, hkdfSalt = null, descr = null, mode = null, returnPubkey = false, nbf = null, exp = null, policy = null, attest = null, kem = null } = opts ?? {};
+    token = await this.#auto(token, 'deriveKey', label, type, kid, opts);   // DEV-535: none passed - the SDK picks it
     const m = checkMode(type, mode);
     const body = { type, label, kid };
     applyPeerKey(body, { extKid, pubkey }, 'deriveKey');
@@ -2739,7 +2850,15 @@ class HEM {
     if (m.mode) body.mode = m.mode;
     if (returnPubkey) body.return_pubkey = true;
     const limits = applyKeyLimits('deriveKey', body, { nbf, exp, policy });   // a policy: invalid_arg, never dropped
-    if (m.v14 || limits) await this.#needs('1.4.0', 'A read-only description or a validity period');
+    const att = attestBlock('deriveKey', attest);
+    if (att) body.attest = att;
+    if (kem !== null) {
+      if (!kem || typeof kem.kid !== 'string' || !KID_RE.test(kem.kid) || !(kem.ct instanceof Uint8Array) || kem.ct.length !== 1088) {
+        throw new HemError('deriveKey: kem is { kid: <ML-KEM-768 key, 32 hex>, ct: 1088 bytes }', { code: 'invalid_arg' });
+      }
+      body.kem = { kid: kem.kid, ct: toB64(kem.ct) };
+    }
+    if (m.v14 || limits || att || kem) await this.#needs('1.4.0', 'A read-only description, a validity period, an attestation or kem');
     return keyEntry(await this.#req('POST', `${this.#baseUrl}/api/keymgmt/derive`, body, token));
   }
 
@@ -3138,19 +3257,23 @@ class HEM {
    * @param {string} kid
    * @param {Uint8Array|string} data  1..2048 bytes
    * @param {object} [opts]
-   * @param {string} [opts.alg]  'SHA2-256' ... 'SHA3-512'; required with a peer
+   * @param {string} [opts.alg]  'SHA2-256' ... 'SHA3-512'; required with a peer. Firmware 1.4
+   *   (DEV-497): 'KMAC128' / 'KMAC256' (NIST SP 800-185) with a stored SHA3-* key or an ECDH peer
    * @param {string} [opts.extKid]      Peer public key stored in the HEM
    * @param {Uint8Array} [opts.pubkey]  Raw peer public key; not with extKid
-   * @returns {Promise<Uint8Array>}  32 / 48 / 64 bytes
+   * @param {Uint8Array|string} [opts.customization]  KMAC only: 1..128 bytes
+   * @param {number} [opts.len]  KMAC only: 16..64 bytes of output (default 32 for KMAC128, 64 for KMAC256)
+   * @returns {Promise<Uint8Array>}  32 / 48 / 64 bytes (KMAC: len)
    */
   async hmacHash(token, kid, data, opts) {
     token = await this.#auto(token, 'hmacHash', kid);   // DEV-535: none passed - the SDK picks it
-    const { alg = null, extKid = null, pubkey = null } = optsArg('hmacHash', arguments, 3);
+    const { alg = null, extKid = null, pubkey = null, customization = null, len = null } = optsArg('hmacHash', arguments, 3);
     const bytes = asBytes(data);
     checkMsgSize('hmacHash', bytes);
     const body = { kid, msg: toB64(bytes) };
     if (alg !== null) body.alg = alg;
     applyPeerKey(body, { extKid, pubkey }, 'hmacHash');
+    if (applyKmac('hmacHash', body, alg, { customization, len })) await this.#needs('1.4.0', 'KMAC');
     const ret = await this.#req('POST', `${this.#baseUrl}/api/crypto/hmac/hash`, body, token);
     if (!ret.mac) throw new HemError('No mac in hmac/hash response', { code: 'hmac_error' });
     return fromB64(ret.mac);
@@ -3170,17 +3293,21 @@ class HEM {
    * @param {string} kid
    * @param {Uint8Array|string} data
    * @param {Uint8Array} mac
-   * @param {object} [opts]  alg, extKid / pubkey, as hmacHash
-   * @returns {Promise<boolean>}  true: the MAC matches
+   * @param {object} [opts]  alg, extKid / pubkey, customization (KMAC), as hmacHash; no len -
+   *   the length of `mac` is used
+   * @returns {Promise<boolean>}  true: the MAC matches. Firmware 1.4: a key the module refuses
+   *   to use (disabled, before nbf) throws 403 instead of answering false
    */
   async hmacVerify(token, kid, data, mac, opts) {
     token = await this.#auto(token, 'hmacVerify', kid);   // DEV-535: none passed - the SDK picks it
-    const { alg = null, extKid = null, pubkey = null } = optsArg('hmacVerify', arguments, 4);
+    const { alg = null, extKid = null, pubkey = null, customization = null, len = null } = optsArg('hmacVerify', arguments, 4);
+    if (len !== null) throw new HemError('hmacVerify: no len - the length of mac is used', { code: 'invalid_arg' });
     const bytes = asBytes(data);
     checkMsgSize('hmacVerify', bytes);
     const body = { kid, msg: toB64(bytes), mac: toB64(mac) };
     if (alg !== null) body.alg = alg;
     applyPeerKey(body, { extKid, pubkey }, 'hmacVerify');
+    if (applyKmac('hmacVerify', body, alg, { customization })) await this.#needs('1.4.0', 'KMAC');
     const ret = await this.#req('POST', `${this.#baseUrl}/api/crypto/hmac/verify`, body, token);
     return ret?.verified === true;
   }
@@ -3264,7 +3391,9 @@ class HEM {
    * @param {string} kid
    * @param {Uint8Array} data  16..2048 bytes, a multiple of 8
    * @param {object} [opts]
-   * @param {'AES128'|'AES192'|'AES256'} [opts.alg='AES256']  KEK size; with a stored key it must be the key's (firmware DEV-519: 400)
+   * @param {string} [opts.alg='AES256']  'AES128' | 'AES192' | 'AES256': KEK size; with a stored key it must be
+   *   the key's (firmware DEV-519: 400). Firmware 1.4 (DEV-487): 'AES128-KWP' / 'AES192-KWP' /
+   *   'AES256-KWP' - RFC 5649 with padding, `data` of any length 1..2048 bytes, no iv
    * @param {Uint8Array} [opts.iv]  8 bytes; default the RFC 3394 IV
    * @param {string} [opts.extKid]
    * @param {Uint8Array} [opts.pubkey]
@@ -3277,6 +3406,7 @@ class HEM {
     checkMsgSize('cipherWrap', data);
     const body = { kid, msg: toB64(data) };
     if (opts.alg) body.alg = opts.alg;
+    if (await this.#kwp('cipherWrap', opts)) checkLen('cipherWrap', 'data', data, LIMITS.cryptoMsg);
     applyPeerKey(body, opts, 'cipherWrap');
     applyHkdf(body, opts, 'cipherWrap');
     if (opts.iv) body.iv = toB64(opts.iv);
@@ -3301,12 +3431,75 @@ class HEM {
     token = await this.#auto(token, 'cipherUnwrap', kid);   // DEV-535: none passed - the SDK picks it
     const body = { kid, msg: toB64(checkLen('cipherUnwrap', 'wrapped', wrapped, LIMITS.cryptoCt)) };
     if (opts.alg) body.alg = opts.alg;
+    if (await this.#kwp('cipherUnwrap', opts)) checkLen('cipherUnwrap', 'wrapped', wrapped, LIMITS.cryptoCt, 16);   // KWP: at least 16 bytes
     applyPeerKey(body, opts, 'cipherUnwrap');
     applyHkdf(body, opts, 'cipherUnwrap');
     if (opts.iv) body.iv = toB64(opts.iv);
     const ret = await this.#req('POST', `${this.#baseUrl}/api/crypto/cipher/unwrap`, body, token);
     if (!ret.unwrapped) throw new HemError('No unwrapped in unwrap response', { code: 'cipher_error' });
     return fromB64(ret.unwrapped);
+  }
+
+  /** FW 1.4: an AES-KWP alg needs firmware 1.4 and takes no iv. Returns whether it is KWP. */
+  async #kwp(op, opts) {
+    if (!KWP_ALGS.includes(opts.alg)) return false;
+    if (opts.iv) throw new HemError(`${op}: KWP takes no iv`, { code: 'invalid_arg' });
+    await this.#needs('1.4.0', 'AES-KWP');
+    return true;
+  }
+
+  /**
+   * AES-CMAC or AES-GMAC with a key in the HEM (firmware 1.4, DEV-492): a
+   * stored AES key, or - with `extKid` / `pubkey` - a key derived by HKDF
+   * from the ECDH secret of the private key `kid` and that peer (info
+   * `encedo-mac:v1:aes<bits>-<cmac|gmac>:` + hkdfCtx). GMAC draws its IV on
+   * the device and returns it; macVerify() needs it back.
+   *
+   * Required scope: 'keymgmt:use:<KID>'
+   *
+   * @param {string} token
+   * @param {string} kid
+   * @param {Uint8Array|string} data  1..2048 bytes
+   * @param {string} alg  'AES128-CMAC' ... 'AES256-GMAC'; the size of the stored key
+   * @param {object} [opts]  extKid / pubkey, hkdfCtx, hkdfSalt (1..128 bytes, peer modes)
+   * @returns {Promise<{mac: Uint8Array, iv: Uint8Array|null}>}  16-byte tag; GMAC also its 12-byte IV
+   */
+  async mac(token, kid, data, alg, opts = {}) {
+    token = await this.#auto(token, 'mac', kid);   // DEV-535: none passed - the SDK picks it
+    const body = macBody('mac', kid, data, alg, opts);
+    await this.#needs('1.4.0', 'crypto/mac');
+    const ret = await this.#req('POST', `${this.#baseUrl}/api/crypto/mac`, body, token);
+    if (!ret?.mac) throw new HemError('No mac in the answer', { code: 'mac_error' });
+    return { mac: fromB64(ret.mac), iv: b64OrNull(ret.iv) };
+  }
+
+  /**
+   * Verify an AES-CMAC / AES-GMAC tag in the HEM (firmware 1.4). Resolves to
+   * the device's `verified`; a GMAC needs the IV mac() returned.
+   *
+   * Required scope: 'keymgmt:use:<KID>'
+   *
+   * @param {string} token
+   * @param {string} kid
+   * @param {Uint8Array|string} data
+   * @param {Uint8Array} tag  16 bytes
+   * @param {string} alg
+   * @param {object} [opts]  iv (12 bytes, GMAC: required), extKid / pubkey, hkdfCtx, hkdfSalt - as mac()
+   * @returns {Promise<boolean>}
+   */
+  async macVerify(token, kid, data, tag, alg, opts = {}) {
+    token = await this.#auto(token, 'macVerify', kid);   // DEV-535: none passed - the SDK picks it
+    const body = macBody('macVerify', kid, data, alg, opts);
+    body.mac = toB64(checkLen('macVerify', 'tag', tag, 16, 16));
+    if (alg.endsWith('-GMAC')) {
+      if (!(opts.iv instanceof Uint8Array)) throw new HemError('macVerify: a GMAC needs the iv mac() returned', { code: 'invalid_arg' });
+      body.iv = toB64(checkLen('macVerify', 'iv', opts.iv, 12, 12));
+    } else if (opts.iv) {
+      throw new HemError('macVerify: an iv is for GMAC', { code: 'invalid_arg' });
+    }
+    await this.#needs('1.4.0', 'crypto/mac');
+    const ret = await this.#req('POST', `${this.#baseUrl}/api/crypto/mac`, body, token);
+    return ret?.verified === true;
   }
 
   /**
@@ -4882,6 +5075,10 @@ function authBlockValid(a) {
   if (typeof a.tts !== 'boolean') return false;
   if (a.org !== undefined && typeof a.org !== 'string') return false;
   if (a.actx !== undefined && (!a.actx || typeof a.actx !== 'object' || Array.isArray(a.actx))) return false;
+  // FW 1.4 (DEV-552): ctx a text or an object, exp the token's end, left its uses
+  if (a.ctx !== undefined && typeof a.ctx !== 'string' && (!a.ctx || typeof a.ctx !== 'object' || Array.isArray(a.ctx))) return false;
+  if (a.exp !== undefined && !Number.isInteger(a.exp)) return false;
+  if (a.left !== undefined && !(Number.isInteger(a.left) && a.left >= 0)) return false;
   if (a.mth === 'ext') return typeof a.akid === 'string' && /^([0-9a-f]{32}|[0-9a-f]{40})$/i.test(a.akid);
   return a.akid === undefined && a.actx === undefined;
 }
@@ -4947,9 +5144,10 @@ class Attest {
    * @param {string} [args.type]  The key's type, for 'ecdh', 'kem', 'hpke'
    * @param {Uint8Array} [args.pubkey]  The key's public key, for 'kem', 'hpke'
    * @param {string} [args.curve]  The older name of `type` (for 'ecdh')
+   * @param {string[]} [args.scope]  Firmware 1.4: only these blocks in the token (see HEM.attest)
    * @returns {Promise<{request: object, state: object}>}
    */
-  static async prepare({ aud, kid = null, includeMetadata = false, pop = null, type = null, pubkey = null, curve = null } = {}) {
+  static async prepare({ aud, kid = null, includeMetadata = false, pop = null, type = null, pubkey = null, curve = null, scope = null } = {}) {
     if (!aud) throw new HemError('prepare: aud is required', { code: 'invalid_arg' });
     if (pop && !kid) throw new HemError('prepare: a proof of possession needs a kid', { code: 'invalid_arg' });
     if (pop && !['sig', 'ecdh', 'kem', 'hpke'].includes(pop)) throw new HemError(`prepare: pop is 'sig', 'ecdh', 'kem' or 'hpke', got ${pop}`, { code: 'invalid_arg' });
@@ -4966,6 +5164,8 @@ class Attest {
     const state = { aud, nonce, kid: kid?.toLowerCase() ?? null, pop };
     if (kid) request.kid = kid;
     if (includeMetadata) request.includeMetadata = true;
+    const sc = checkAttestScope('prepare', scope, kid);   // FW 1.4 (DEV-542)
+    if (sc) request.scope = sc;
     const audBytes = strToBytes(aud);
     if (pop === 'sig') {
       request.popArgs = {};
@@ -5036,7 +5236,7 @@ class Attest {
    *          actx: object|null, akid: string|null, trustedTime: boolean}|null}>}
    */
   static async verify(jwt, state = null, { now = Math.floor(Date.now() / 1000), leeway = 300, requireAuth = false, org = null, maxAge = null } = {}) {
-    const r = { ok: false, failed: [], expired: false, skid: null, skid256: null, point: null, header: null, claims: null, pop: { method: null, result: 'none' }, auth: null };
+    const r = { ok: false, failed: [], expired: false, skid: null, skid256: null, point: null, header: null, claims: null, pop: { method: null, result: 'none' }, auth: null, scope: null };
     const check = (name, pass) => { if (!pass) r.failed.push(name); return pass; };
     const parts = attestationText(jwt).split('.');
     if (!check('format', parts.length === 3)) return r;
@@ -5064,7 +5264,13 @@ class Attest {
     check('times', Number.isInteger(c.iat) && Number.isInteger(c.exp) && c.iat < c.exp);
     r.expired = Number.isInteger(c.exp) && now > c.exp + leeway;
     check('jti', UUID4.test(String(c.jti ?? '')));
-    check('device', typeof c.device?.hwv === 'string' && typeof c.device?.fwv === 'string');
+    // FW 1.4 (DEV-542): a token limited by `scope` carries only the blocks named there - the device
+    // block whole, its assurance alone, or none
+    const scoped = Array.isArray(c.scope) ? c.scope : null;
+    r.scope = scoped ? [...scoped] : null;
+    if (!scoped || scoped.includes('device')) check('device', typeof c.device?.hwv === 'string' && typeof c.device?.fwv === 'string');
+    else if (scoped.includes('assurance')) check('device', c.device !== undefined && c.device !== null && typeof c.device === 'object' && 'assurance' in c.device);
+    if (scoped) check('scope', scoped.every((x) => ATTEST_SCOPES.includes(x)) && (!scoped.includes('key') || c.key !== undefined) && (!scoped.includes('host') || c.host !== undefined));
     if (state) {
       check('aud', c.aud === state.aud);
       check('nonce', typeof c.nonce === 'string' && bytesEqual(fromB64(c.nonce), state.nonce));
@@ -5079,7 +5285,9 @@ class Attest {
       if (check('auth', authBlockValid(c.auth))) {
         const a = c.auth;
         r.auth = { method: a.mth, iat: a.iat, age: a.age, authTime: c.iat - a.age, org: a.org ?? null,
-          actx: a.actx ?? null, akid: a.akid ? a.akid.toLowerCase() : null, trustedTime: a.tts };
+          actx: a.actx ?? null, akid: a.akid ? a.akid.toLowerCase() : null, trustedTime: a.tts,
+          // FW 1.4 (DEV-552): what the token was asked for (a text or an object), its end, its uses left
+          ctx: a.ctx ?? null, exp: a.exp ?? null, left: a.left ?? null };
       }
     } else if (requireAuth) check('auth', false);
     if (org != null) check('org', r.auth?.org === org);
@@ -5299,5 +5507,5 @@ class Attest {
   }
 }
 
-export { Attest, BIP39_WORDS, Broker, ENCEDO_DEVICE_CA_SHA256, ENCEDO_ROOT_SHA256, HEM, HemError, REQUIRED_SCOPES, entropyToMnemonic, generateMnemonic, hpkeSendExport, jwtParse, messageHash, mnemonicToEntropy, pairingCode, validateMnemonic, verifyLog, verifyLoggerKey };
+export { Attest, BIP39_WORDS, Broker, ENCEDO_DEVICE_CA_SHA256, ENCEDO_ROOT_SHA256, HEM, HemError, REQUIRED_SCOPES, entropyToMnemonic, generateMnemonic, hpkeSendExport, jwtParse, messageHash, mnemonicToEntropy, pairingCode, parseSignLogEntry, validateMnemonic, verifyLog, verifyLoggerKey };
 //# sourceMappingURL=hem-sdk.browser.js.map

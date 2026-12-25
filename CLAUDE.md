@@ -195,7 +195,10 @@ have their own webshell); the method stays for other callers.
 ## API spec source
 
 The SDK is for firmware 1.3 and later (decided 2026-11-06: older firmware is
-retired with 1.3, so there is no compatibility with it). The firmware's own
+retired with 1.3, so there is no compatibility with it). Firmware 1.4 is
+covered whole since tag `sdk_fw_1.4.0` (2026-12-25), from the claude.ai
+artifact "HEM REST API 1.4.x - changes" and Jira DEV-440; a 1.4 option is
+refused with `fw_unsupported` on 1.3 before the request. The firmware's own
 reference is the first source: `encedo_firmware/docs/HEM_API_reference_1.3.x.md`
 (sibling repo, also rendered as `docs/out/HEM_API_reference_1.3.x.html`) -
 every endpoint, field, status code and the order the checks run in, generated

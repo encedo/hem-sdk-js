@@ -540,6 +540,12 @@ const ok = await hem.hmacVerify(token, kid, data, mac, { alg: 'SHA2-256' }); // 
 // MAC key = ECDH(kid, myOwnPubKey) — never leaves the device. The peer modes need alg.
 const mac2 = await hem.hmacHash(token, kid, data, { alg: 'SHA2-256', pubkey: myPubKeyBytes });
 await hem.hmacVerify(token, kid, data, mac2, { alg: 'SHA2-256', pubkey: myPubKeyBytes });
+
+// Firmware 1.4: KMAC (SP 800-185) with a SHA3 key, and AES-CMAC / AES-GMAC with an AES key
+const kmac = await hem.hmacHash(token, sha3Kid, data, { alg: 'KMAC256', customization: 'app-v1', len: 32 });
+await hem.hmacVerify(token, sha3Kid, data, kmac, { alg: 'KMAC256', customization: 'app-v1' });
+const { mac: tag, iv } = await hem.mac(token, aesKid, data, 'AES256-GMAC');   // GMAC: the device draws the iv
+await hem.macVerify(token, aesKid, data, tag, 'AES256-GMAC', { iv });          // CMAC: no iv
 ```
 
 ### Symmetric encryption
@@ -575,6 +581,10 @@ const unwrapped = await hem.cipherUnwrap(token, kid, wrapped);
 const opts = { pubkey: myPubKeyBytes, hkdfCtx: 'ENC-WG-PSK-v1' };
 const psk      = await hem.cipherWrap(token, kid, pskBytes, opts);
 const pskPlain = await hem.cipherUnwrap(token, kid, psk, opts);
+
+// Firmware 1.4: AES-KWP (RFC 5649) - any length 1..2048, the padding removed on unwrap, no iv
+const kwp = await hem.cipherWrap(token, kid, new TextEncoder().encode('any length'), { alg: 'AES256-KWP' });
+await hem.cipherUnwrap(token, kid, kwp, { alg: 'AES256-KWP' });
 ```
 
 ### Post-quantum (ML-KEM / ML-DSA)
@@ -784,6 +794,24 @@ const dev = await attest.verifyDevice(r.point, crt);   // { ok, chain }
 // 2. attest.encedo.com: the registry of issued certificates and the revocation lists.
 const { status } = await attest.validate(jwt, { crt });   // valid | valid_unverified | invalid
 const known = await attest.skidKnown(r.skid);              // only the SKID leaves the client
+```
+
+### Firmware 1.4: a limited token, a new key attested in its own call
+
+```js
+// Only the blocks named: here the key and the device's assurance, no hardware details
+const { request, state } = await Attest.prepare({ aud: 'bank-7', kid, pop: 'sig', scope: ['key', 'assurance'] });
+const r = await Attest.verify(await hem.attest(token, request), state);
+r.scope;                       // ['key', 'assurance']
+r.auth?.ctx; r.auth?.left;     // the token's ctx and its uses left, when it had them
+
+// The attestation of a key made now (no kid: it has none yet) - one call, scope keymgmt:gen
+const { request: att } = await Attest.prepare({ aud: 'bank-7', pop: 'sig' });
+const key = await hem.createKeyPair(gen, 'Payments', 'ED25519', { attest: att });
+key.attestation;               // the JWT, or key.attestationError when it could not be made
+
+// Hybrid derive: ECDH with the peer plus an ML-KEM-768 secret the HEM decapsulates (DEV-538)
+await hem.deriveKey(undefined, 'Session', 'AES256', ecdhKid, { extKid: peerKid, kem: { kid: mlkemKid, ct } });
 ```
 
 ### The login context (FW 1.3, DEV-511)

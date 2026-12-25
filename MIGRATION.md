@@ -1,5 +1,37 @@
 # Upgrading the SDK
 
+## Firmware 1.4, part 3: MAC, KMAC, KWP, attestation, log (2026-12-25) - tag `sdk_fw_1.4.0`
+
+Nothing breaks: a call that worked before works the same way. With parts 1
+and 2 below, the SDK covers the whole API of firmware 1.4.0 (`key_ops` and
+`TYPED` come with 1.4.1 or later); every option of 1.4 throws
+`fw_unsupported` on a 1.3 module before the request.
+
+- `mac()` / `macVerify()` (new): AES-CMAC and AES-GMAC (crypto/mac, DEV-492),
+  a stored AES key or an ECDH peer with hkdfCtx / hkdfSalt; GMAC returns its iv.
+- `hmacHash` / `hmacVerify`: alg `KMAC128` / `KMAC256` with `customization`
+  (and `len` for the hash), DEV-497. `hmacVerify` throws 403 for a key the
+  module refuses to use, instead of answering false.
+- `cipherWrap` / `cipherUnwrap`: alg `AES128-KWP` ... `AES256-KWP` (RFC 5649,
+  DEV-487), any length 1..2048, no iv.
+- `attest()` and `Attest.prepare()`: `scope` (DEV-542) - only the blocks
+  named. `Attest.verify` takes a token limited that way (the device block only
+  when `device` or `assurance` is named), returns `scope`, and `auth` carries
+  `ctx`, `exp`, `left` (DEV-552).
+- `createKeyPair` / `deriveKey`: `attest` - the attestation of the new key in
+  the same call (DEV-536): the entry's `attestation`, or `attestationError`
+  when the key was stored without one. `deriveKey`: `kem` (hybrid ECDH +
+  ML-KEM-768, DEV-538); its token also holds `keymgmt:use:<kem.kid>`
+  (`REQUIRED_SCOPES.deriveKey` is a function of the call's arguments now, like
+  xwingDecaps).
+- `parseSignLogEntry()` (new export): KID, digest and token ctx of a signature
+  entry in the audit log (DEV-551).
+- Unchanged and fine: `system/config` takes `allow_bridge`, `gen_csr` and a
+  P-384 `tls.key` through `setConfig` as given; `getVersion` returns
+  `development` in an R&D build.
+- What to do: nothing. A caller that read `REQUIRED_SCOPES.deriveKey` as an
+  array calls it with the arguments (nothing in the consumers table does).
+
 ## Firmware 1.4, part 2: keys (2026-12-25)
 
 Nothing breaks: a call that worked before works the same way.
